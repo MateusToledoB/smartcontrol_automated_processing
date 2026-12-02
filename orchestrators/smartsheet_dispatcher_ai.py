@@ -1,134 +1,133 @@
-﻿from datetime import datetime, timedelta
-import datetime as dt
+"""Apontamento ímpar: validação e resultado por linha, sem repetir salvamentos."""
+from datetime import datetime
+import re
 import signal
+import traceback
 
 from core.settings import settings
 from infrastructure.smartsheet.smartsheet_client import SmartsheetClient
 from infrastructure.frontend_mapping.api_mapping_site import send_execution_mapping
 from services.apontamento_impar.apontamento_impar import ApontamentoImpar
-
 from utils.driver_factory import DriverFactory
+from orchestrators.smartsheet_dispatcher_temp import (
+    mapear_linha, recusa, normalizar_resultado, salvar_pendente,
+    sincronizar_pendente, PENDENTES,
+)
+
+
+def validar_hora(valor):
+    if valor is None or valor == '' or valor == 'Preencher HC':
+        return valor
+    texto = str(valor).strip()
+    if not re.fullmatch(r'(?:[01]?\d|2[0-3]):[0-5]\d', texto):
+        raise ValueError('Marcação/Entrada deve conter horário HH:MM ou Preencher HC.')
+    return datetime.strptime(texto, '%H:%M').time()
+
+
+def painel(total, inicio, running):
+    if not settings.URL_API_MAPPING_SITE:
+        return
+    try:
+        send_execution_mapping('apontamento_impar', 'Apontamento impar',
+                               total, inicio, running=running)
+    except Exception:
+        print('[dispatcher_ai] Falha no painel de acompanhamento.')
+        traceback.print_exc()
 
 
 class SmartsheetDispatcher:
     @staticmethod
     def main(worker_id: int, total_workers: int = 1):
+        if total_workers < 1 or not 1 <= worker_id <= total_workers:
+            raise ValueError('worker_id deve estar entre 1 e total_workers.')
         stop_requested = False
 
-        def _handle_shutdown(signum, _frame):
+        def encerrar(signum, _frame):
             nonlocal stop_requested
             stop_requested = True
-            print(f"[dispatcher_ai] Sinal {signum} recebido. Encerrando com flush pendente...")
+            print(f'[dispatcher_ai] Sinal {signum}; finalizando a linha atual.')
 
-        signal.signal(signal.SIGTERM, _handle_shutdown)
-        signal.signal(signal.SIGINT, _handle_shutdown)
-        sheet, _, token, sheet_id, _ = SmartsheetClient.setup_smartsheet(settings.SHEET_ID_APONTAMENTO_IMPAR)
-        nome_coluna_para_indice = {coluna.title: index for index, coluna in enumerate(sheet.columns)}
-
-        if worker_id < 1 or worker_id > total_workers:
-            raise ValueError(f"worker_id deve estar entre 1 e {total_workers}")
-
-        total = len(sheet.rows)
-        base, resto = divmod(total, total_workers)
-        indice_worker = worker_id - 1
-        start = indice_worker * base + min(indice_worker, resto)
-        end = start + base + (1 if indice_worker < resto else 0)
-
-        bloco_linhas = sheet.rows[start:end]
-
-        driver = DriverFactory.create_browser_driver()
-        batch_size = 50
-        execution_start_time = datetime.now()
-        send_execution_mapping("apontamento_impar", "Apontamento impar", 0, execution_start_time, running=True, starting=True)
-        all_updates = []
-        batch_start_time = datetime.now()
+        signal.signal(signal.SIGTERM, encerrar)
+        signal.signal(signal.SIGINT, encerrar)
+        sheet, _, token, sheet_id, smart = SmartsheetClient.setup_smartsheet(
+            settings.SHEET_ID_APONTAMENTO_IMPAR)
+        smart.errors_as_exceptions(True)
+        obrigatorias = {'Status', 'Motivo Recusa', 'Data_do_Registro',
+                        'Motivo Alteração', 'Marcação/Entrada', 'Link1'}
+        faltantes = obrigatorias - {c.title for c in sheet.columns}
+        if faltantes:
+            raise ValueError('Colunas ausentes: ' + ', '.join(sorted(faltantes)))
+        base, resto = divmod(len(sheet.rows), total_workers)
+        indice = worker_id - 1
+        start = indice * base + min(indice, resto)
+        end = start + base + int(indice < resto)
+        linhas = sheet.rows[start:end]
+        total = 0
+        inicio = datetime.now()
+        driver = None
+        # Repete somente a sincronização de resultados já obtidos no portal.
+        for row in linhas:
+            caminho = PENDENTES / f'{sheet_id}_{row.id}.json'
+            if caminho.is_file():
+                total += int(sincronizar_pendente(smart, sheet, caminho))
+        painel(total, inicio, True)
         try:
-            for linha in bloco_linhas:
-                updates = []
+            for row in linhas:
                 if stop_requested:
-                    print("[dispatcher_ai] Interrupcao solicitada, finalizando loop para aplicar update_bulk.")
                     break
-                dados_celulas = {
-                    coluna.title: linha.cells[nome_coluna_para_indice[coluna.title]].value
-                    for coluna in sheet.columns
-                    if coluna.title in nome_coluna_para_indice
-                }
-
-                data_registro_str = dados_celulas.get('Data_do_Registro', None)
-                data_registro_EUA = datetime.strptime(data_registro_str, "%Y-%m-%d")
-                data_registro     = data_registro_EUA.strftime("%d/%m/%Y")
-                link1_ponto       = dados_celulas.get('Link1', None)
-                status            = dados_celulas.get('Status', None)
-                motivo_recusa     = dados_celulas.get('Motivo Recusa', None)
-                colaborador       = dados_celulas.get('Colaborador', None)
-                entrada           = dados_celulas.get('Marcação/Entrada', None)
-                saida             = dados_celulas.get('Horário de Saída', None)
-                intervalo         = dados_celulas.get('Tempo de Intervalo', None)
-                gerente_regional  = dados_celulas.get('Gerente_Regional', None)
-                cpf               = colaborador.split("-")[0].strip() if colaborador and "-" in colaborador else None
-                cpf               = str(cpf).zfill(11) if cpf is not None else None
-
-                if intervalo is not None:
-                    horas, minutos = map(int, intervalo.split(":"))
-                    intervalo = timedelta(hours=horas, minutes=minutos)
-
-                hora_informada = dados_celulas.get('Marcação/Entrada', None)
-                if hora_informada and hora_informada != "Preencher HC":
-                    hora_informada = dt.datetime.strptime(hora_informada, "%H:%M").time()
-
-                classificacao    = dados_celulas.get('Classificação da Falta', None)
-                motivo_alteracao = dados_celulas.get('Motivo Alteração', None)
-                motivo_alteracao_normalizado = str(motivo_alteracao).strip().lower()
-                row_id           = linha.id
-                linha_numero     = linha.row_number
-
-                if status is None:
-                    print(f"linha {linha_numero} - Colaborador: {colaborador} - Data: {data_registro} Classificação: {classificacao}")
-
-                    driver.get(link1_ponto)
-                    match str(motivo_alteracao).strip().lower():
-                        case "02.1 - apontamento ímpar":
-                            service = ApontamentoImpar(
-                                driver=driver,
-                                row_id=row_id,
-                                sheet_id=sheet_id,
-                                token=token,
-                                data_registro=data_registro,
-                                hora_informada=hora_informada,
-                                gerente_regional=gerente_regional
-                            )
-                            updates = service.adjust()
-
-                    if updates:
-                        all_updates.append({
-                            "row_id": row_id,
-                            "updates": updates
-                        })
-                        if len(all_updates) >= batch_size:
-                            batch_count = len(all_updates)
-                            try:
-                                SmartsheetClient.update_bulk(all_updates, settings.SHEET_ID_APONTAMENTO_IMPAR)
-                            finally:
-                                send_execution_mapping("apontamento_impar", "Apontamento impar", batch_count, batch_start_time, running=True)
-                                all_updates.clear()
-                                batch_start_time = datetime.now()
-
-        except Exception as e:
-            print(f'erro: {e}')
-        finally:
-            driver.quit()
-            if all_updates:
-                final_count = len(all_updates)
+                dados = mapear_linha(sheet, row)
+                if dados.get('Status') is not None:
+                    continue
+                atual = smart.Sheets.get_row(sheet.id, row.id)
+                dados = mapear_linha(sheet, atual)
+                if dados.get('Status') is not None:
+                    continue
+                # Mantém o escopo original deste robô.
+                if str(dados.get('Motivo Alteração')).strip().lower() != '02.1 - apontamento ímpar':
+                    continue
+                fase = 'validacao'
                 try:
-                    SmartsheetClient.update_bulk(all_updates, settings.SHEET_ID_APONTAMENTO_IMPAR)
-                finally:
-                    send_execution_mapping("apontamento_impar", "Apontamento impar", final_count, batch_start_time, running=False)
-            else:
-                print("[dispatcher_ai] Nenhum update pendente; enviando status para API com 0 linhas.")
-                send_execution_mapping("apontamento_impar", "Apontamento impar", 0, batch_start_time, running=False)
+                    hora = validar_hora(dados.get('Marcação/Entrada'))
+                    data = datetime.strptime(str(dados.get('Data_do_Registro')), '%Y-%m-%d').strftime('%d/%m/%Y')
+                    celula_link = next((c for c in atual.cells
+                        if c.column_id == next(col.id for col in sheet.columns if col.title == 'Link1')), None)
+                    link = getattr(getattr(celula_link, 'hyperlink', None), 'url', None) or dados.get('Link1')
+                    if not isinstance(link, str) or not link.startswith(('http://', 'https://')):
+                        raise ValueError('Link1 ausente ou inválido.')
+                    print(f'[dispatcher_ai] Linha {row.row_number} | Data {data}')
+                    fase = 'abertura do ponto'
+                    if driver is None:
+                        driver = DriverFactory.create_browser_driver()
+                    driver.switch_to.default_content()
+                    driver.get(link)
+                    fase = 'tratamento'
+                    servico = ApontamentoImpar(driver=driver, row_id=row.id,
+                        sheet_id=sheet_id, token=token, data_registro=data,
+                        hora_informada=hora, gerente_regional=dados.get('Gerente_Regional'))
+                    updates = normalizar_resultado(servico.adjust())
+                except Exception as exc:
+                    traceback.print_exc()
+                    if fase == 'validacao':
+                        updates = recusa('Dados inválidos no Smartsheet: ' + str(exc))
+                    else:
+                        updates = recusa(f'Falha na etapa de {fase}: {type(exc).__name__}. '
+                            'Tratamento não confirmado; conferir o ponto antes de repetir.')
+                print(f'[dispatcher_ai] Linha {row.row_number} | Resultado: {updates}')
+                # Falha da API encerra o ciclo preservando o resultado para replay.
+                caminho = salvar_pendente(sheet_id, row.id, updates)
+                total += int(sincronizar_pendente(smart, sheet, caminho))
+                painel(total, inicio, True)
+        finally:
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    traceback.print_exc()
+            painel(total, inicio, False)
+            print(f'[dispatcher_ai] Ciclo encerrado: {total} resultados sincronizados.')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     import sys
-    SmartsheetDispatcher.main(int(sys.argv[1]))
-
+    SmartsheetDispatcher.main(int(sys.argv[1]) if len(sys.argv) > 1 else 1,
+                             int(sys.argv[2]) if len(sys.argv) > 2 else 1)

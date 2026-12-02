@@ -1,3 +1,4 @@
+from utils.pesquisa_temporarios import abrir_editor_pe
 import datetime as dt
 from datetime import datetime, timedelta
 import re
@@ -53,10 +54,7 @@ class FaltaAbono:
         updates = []
         try:
             classificacao_fata = FaltaAbono.dict_classificacao_fata[self.classificacao_falta_lancado.strip().lower()]
-            self.driver.switch_to.default_content()
-            WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.XPATH, '//*[@id="scroll_table_1"]/tbody/tr[3]/td[1]/a/img'))
-            ).click()
+            abrir_editor_pe(self.driver)
             time.sleep(1)
             WebDriverWait(self.driver, 200).until(
                 EC.invisibility_of_element_located((By.ID, "sc-loading-div"))

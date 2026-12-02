@@ -1,0 +1,148 @@
+"""Pesquisa de Temporários: sincronização da tela, sem salvar tratamentos."""
+from selenium.common.exceptions import (
+    ElementClickInterceptedException, NoSuchElementException,
+    NoSuchFrameException, StaleElementReferenceException,
+)
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+
+class ColaboradorNaoEncontrado(RuntimeError):
+    pass
+
+
+MENSAGEM_NAO_ENCONTRADO = (
+    "Colaborador não encontrado com os filtros da pesquisa. "
+    "Verificar CPF, status cadastral e acesso do usuário."
+)
+
+
+def aguardar_livre(driver, timeout=30):
+    """Espera o debounce do CPF, as consultas AJAX e a camada Aguarde."""
+    def livre(d):
+        return d.execute_script("""
+            const loaders = [...document.querySelectorAll('#sc-loading-div')];
+            const bloqueado = loaders.some(e => e.classList.contains('is-active') &&
+                e.getClientRects().length > 0);
+            const debounce = Number(window.countdown_numbercolaborador_id || 0);
+            const jq = window.$j || window.jQuery;
+            return document.readyState !== 'loading' && !bloqueado &&
+                debounce <= 0 && (!jq || Number(jq.active || 0) === 0);
+        """)
+    WebDriverWait(driver, timeout).until(livre)
+
+
+def clicar(driver, xpath, javascript=False, timeout=30):
+    """Reobtém o elemento em até três tentativas; somente cliques de pesquisa."""
+    for tentativa in range(3):
+        try:
+            aguardar_livre(driver, timeout)
+            elemento = WebDriverWait(driver, timeout).until(
+                EC.element_to_be_clickable((By.XPATH, xpath)))
+            if javascript:
+                driver.execute_script("arguments[0].click();", elemento)
+            else:
+                elemento.click()
+            return
+        except (StaleElementReferenceException, ElementClickInterceptedException):
+            if tentativa == 2:
+                raise
+
+
+def preencher(driver, xpath, valor, javascript=False, timeout=30):
+    for tentativa in range(3):
+        try:
+            aguardar_livre(driver, timeout)
+            elemento = WebDriverWait(driver, timeout).until(
+                EC.element_to_be_clickable((By.XPATH, xpath)))
+            if javascript:
+                driver.execute_script("arguments[0].value = arguments[1];", elemento, valor)
+            else:
+                elemento.clear()
+                elemento.send_keys(valor)
+            return
+        except StaleElementReferenceException:
+            if tentativa == 2:
+                raise
+
+
+def aguardar_resultado(driver, timeout=45):
+    def consultar(d):
+        d.switch_to.default_content()
+        try:
+            frames = d.find_elements(By.CSS_SELECTOR,
+                "iframe[src*='/FolhaPonto/tratamentoFuncionarios/']")
+            for frame in frames:
+                d.switch_to.frame(frame)
+                try:
+                    texto = d.find_element(By.TAG_NAME, 'body').text.casefold()
+                    if 'nenhum colaborador corresponde aos filtros de pesquisa selecionados' in texto:
+                        return 'nao_encontrado'
+                    elementos = d.find_elements(By.CSS_SELECTOR, '#massa_button, #scroll_table_1')
+                    if any(e.is_displayed() for e in elementos):
+                        return 'encontrado'
+                finally:
+                    d.switch_to.default_content()
+            return False
+        except (StaleElementReferenceException, NoSuchElementException, NoSuchFrameException):
+            return False
+        finally:
+            d.switch_to.default_content()
+
+    resultado = WebDriverWait(driver, timeout).until(consultar)
+    if resultado == 'nao_encontrado':
+        raise ColaboradorNaoEncontrado(MENSAGEM_NAO_ENCONTRADO)
+    return resultado
+
+
+def pesquisar_temporario(driver, cpf, data_registro):
+    driver.switch_to.default_content()
+    clicar(driver, "//*[normalize-space(text())='Ponto']", javascript=True)
+    clicar(driver, "//*[normalize-space(text())='Tratar']", javascript=True)
+    preencher(driver, "//*[@id='data_inicial']", data_registro, javascript=True)
+    preencher(driver, "//*[@id='data_final']", data_registro, javascript=True)
+    clicar(driver, "//*[@id='_colaborador_tipo_filtro_Funcionario.Cpf']")
+    preencher(driver, "//*[@id='_colaborador_filtro']", cpf)
+    aguardar_livre(driver)
+    clicar(driver, "//input[@value='Pesquisar']")
+    return aguardar_resultado(driver)
+
+
+def abrir_editor_pe(driver, timeout=60):
+    """Abre o editor existente na tabela principal ou no frame de resultados.
+
+    Repete apenas a localização/abertura, nunca ações de salvar tratamento.
+    Mantém o seletor original; sem resultado não escolhe outro colaborador.
+    """
+    seletor = '//*[@id="scroll_table_1"]/tbody/tr[3]/td[1]/a/img'
+
+    def tentar(d):
+        try:
+            d.switch_to.default_content()
+            contextos = [None] + d.find_elements(By.CSS_SELECTOR,
+                "iframe[src*='/FolhaPonto/tratamentoFuncionarios/']")
+            for frame in contextos:
+                d.switch_to.default_content()
+                if frame is not None:
+                    d.switch_to.frame(frame)
+                bloqueado = d.execute_script("""
+                    return [...document.querySelectorAll('#sc-loading-div')]
+                        .some(e => e.classList.contains('is-active') &&
+                            e.getClientRects().length > 0);
+                """)
+                if bloqueado:
+                    continue
+                elementos = d.find_elements(By.XPATH, seletor)
+                if len(elementos) == 1 and elementos[0].is_displayed() and elementos[0].is_enabled():
+                    elementos[0].click()
+                    return True
+            return False
+        except (StaleElementReferenceException, ElementClickInterceptedException,
+                NoSuchElementException, NoSuchFrameException):
+            return False
+        finally:
+            d.switch_to.default_content()
+
+    WebDriverWait(driver, timeout).until(tentar,
+        message='PE: botão de edição indisponível na tabela de ponto após aguardar carregamento e frame de resultados.')

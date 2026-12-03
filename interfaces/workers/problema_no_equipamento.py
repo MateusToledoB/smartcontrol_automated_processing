@@ -6,7 +6,7 @@ from datetime import datetime
 from threading import Event
 
 INTERVAL_SECONDS = 5 * 60
-TOTAL_WORKERS = 8
+TOTAL_WORKERS = 4
 STOP_EVENT = Event()
 
 

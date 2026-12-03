@@ -299,11 +299,7 @@ class FaltaAbono:
             if ponto_fechado:
                 motivo = "Ponto fechado."
             else:
-                detalhe = " ".join(str(e).split())[:180]
-                motivo = (
-                    f"Erro ao tratar falta: {type(e).__name__}: {detalhe}. "
-                    "Tratamento não confirmado; conferir o ponto antes de repetir."
-                )
+                motivo = "Tratamento não confirmado. Conferir o ponto antes de repetir."
             updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
             updates.append({"column": "Status", "value": "Não Tratado"})
             updates.append({"column": "Motivo Recusa", "value": motivo})

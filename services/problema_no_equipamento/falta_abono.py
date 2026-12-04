@@ -54,9 +54,12 @@ class FaltaAbono:
         try:
             classificacao_fata = FaltaAbono.dict_classificacao_fata[self.classificacao_falta_lancado.strip().lower()]
             self.driver.switch_to.default_content()
+          
             WebDriverWait(self.driver, 10).until(
                 EC.element_to_be_clickable((By.XPATH, '//*[@id="scroll_table_1"]/tbody/tr[3]/td[1]/a/img'))
             ).click()
+        
+                
             time.sleep(1)
             WebDriverWait(self.driver, 200).until(
                 EC.invisibility_of_element_located((By.ID, "sc-loading-div"))
@@ -281,35 +284,22 @@ class FaltaAbono:
                     return updates
                 
         except Exception as e:
-            print(f'[FaltaAbono] Erro original: {type(e).__name__}: {e}')
-            traceback.print_exc()
-            # Mantém a pausa de cinco minutos já existente nessa versão.
-            time.sleep(300)
+           
+            
+            time.sleep(3)
             xpath_fechado = "//span[@title='Fechado']//img[@src='/smartgps/images/bt_travar_d.png']"
-            ponto_fechado = False
             try:
-                ponto_fechado = bool(self.driver.find_elements(By.XPATH, xpath_fechado))
-            except Exception:
-                pass
-            try:
-                self.driver.switch_to.default_content()
-                ponto_fechado = ponto_fechado or bool(
-                    self.driver.find_elements(By.XPATH, xpath_fechado)
-                )
-            except Exception:
-                pass
-            if ponto_fechado:
-                motivo = "Ponto fechado."
-            else:
-                detalhe = " ".join(str(e).split())[:180]
-                motivo = (
-                    f"Erro ao tratar falta: {type(e).__name__}: {detalhe}. "
-                    "Tratamento não confirmado; conferir o ponto antes de repetir."
-                )
-            updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
-            updates.append({"column": "Status", "value": "Não Tratado"})
-            updates.append({"column": "Motivo Recusa", "value": motivo})
-            return updates
+                campo_cadeado = self.driver.find_elements(By.XPATH, xpath_fechado)
+            
+                updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
+                updates.append({"column": "Status", "value": "Não Tratado"})
+                updates.append({"column": "Motivo Recusa", "value": "ponto fechado"})
+                return updates
+            except:
+                updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
+                updates.append({"column": "Status", "value": "Não Tratado"})
+                updates.append({"column": "Motivo Recusa", "value": "erro não mapeado"})
+                return updates
 
         return updates
 

@@ -288,18 +288,16 @@ class FaltaAbono:
             
             time.sleep(3)
             xpath_fechado = "//span[@title='Fechado']//img[@src='/smartgps/images/bt_travar_d.png']"
+            # find_elements não lança erro quando não acha: retorna lista vazia.
             try:
                 campo_cadeado = self.driver.find_elements(By.XPATH, xpath_fechado)
-            
-                updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
-                updates.append({"column": "Status", "value": "Não Tratado"})
-                updates.append({"column": "Motivo Recusa", "value": "ponto fechado"})
-                return updates
-            except:
-                updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
-                updates.append({"column": "Status", "value": "Não Tratado"})
-                updates.append({"column": "Motivo Recusa", "value": "erro não mapeado"})
-                return updates
+            except Exception:
+                campo_cadeado = []
+            motivo = "ponto fechado" if campo_cadeado else "erro não mapeado"
+            updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
+            updates.append({"column": "Status", "value": "Não Tratado"})
+            updates.append({"column": "Motivo Recusa", "value": motivo})
+            return updates
 
         return updates
 

@@ -279,27 +279,14 @@ class FaltaAbono:
                     return updates
                 
         except Exception as e:
-            print(f'[FaltaAbono] Erro original: {type(e).__name__}: {e}')
-            traceback.print_exc()
-            # Mantém a pausa de cinco minutos já existente nessa versão.
-            time.sleep(300)
+            time.sleep(3)
             xpath_fechado = "//span[@title='Fechado']//img[@src='/smartgps/images/bt_travar_d.png']"
-            ponto_fechado = False
+            # find_elements não lança erro quando não acha: retorna lista vazia.
             try:
-                ponto_fechado = bool(self.driver.find_elements(By.XPATH, xpath_fechado))
+                campo_cadeado = self.driver.find_elements(By.XPATH, xpath_fechado)
             except Exception:
-                pass
-            try:
-                self.driver.switch_to.default_content()
-                ponto_fechado = ponto_fechado or bool(
-                    self.driver.find_elements(By.XPATH, xpath_fechado)
-                )
-            except Exception:
-                pass
-            if ponto_fechado:
-                motivo = "Ponto fechado."
-            else:
-                motivo = "Tratamento não confirmado. Conferir o ponto antes de repetir."
+                campo_cadeado = []
+            motivo = "ponto fechado" if campo_cadeado else "erro não mapeado"
             updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
             updates.append({"column": "Status", "value": "Não Tratado"})
             updates.append({"column": "Motivo Recusa", "value": motivo})

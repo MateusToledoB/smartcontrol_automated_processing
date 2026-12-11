@@ -98,14 +98,49 @@ def aguardar_resultado(driver, timeout=45):
 
 def pesquisar_temporario(driver, cpf, data_registro):
     driver.switch_to.default_content()
+
     clicar(driver, "//*[normalize-space(text())='Ponto']", javascript=True)
+
     clicar(driver, "//*[normalize-space(text())='Tratar']", javascript=True)
+
     preencher(driver, "//*[@id='data_inicial']", data_registro, javascript=True)
+
     preencher(driver, "//*[@id='data_final']", data_registro, javascript=True)
-    clicar(driver, "//*[@id='_colaborador_tipo_filtro_Funcionario.Cpf']")
-    preencher(driver, "//*[@id='_colaborador_filtro']", cpf)
+
+    # ==========================================
+    # STATUS DO COLABORADOR: TODOS
+    # ==========================================
+
+    clicar(
+        driver,
+        "//input[@id='_combo_colaborador_status' and @value='0']"
+    )
+
     aguardar_livre(driver)
+
+    WebDriverWait(driver, 30).until(
+        EC.element_located_to_be_selected(
+            (By.ID, "_combo_colaborador_status")
+        )
+    )
+
+    print(
+        "[Temporarios] Status do colaborador: TODOS",
+        flush=True
+    )
+
+    # ==========================================
+    # PESQUISA ORIGINAL POR CPF
+    # ==========================================
+
+    clicar(driver, "//*[@id='_colaborador_tipo_filtro_Funcionario.Cpf']")
+
+    preencher(driver, "//*[@id='_colaborador_filtro']", cpf)
+
+    aguardar_livre(driver)
+
     clicar(driver, "//input[@value='Pesquisar']")
+
     return aguardar_resultado(driver)
 
 

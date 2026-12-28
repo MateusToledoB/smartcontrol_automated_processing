@@ -1,4 +1,5 @@
 """Apontamento ímpar: validação e resultado por linha, sem repetir salvamentos."""
+import argparse
 from datetime import datetime
 import re
 import signal
@@ -9,10 +10,26 @@ from infrastructure.smartsheet.smartsheet_client import SmartsheetClient
 from infrastructure.frontend_mapping.api_mapping_site import send_execution_mapping
 from services.apontamento_impar.apontamento_impar import ApontamentoImpar
 from utils.driver_factory import DriverFactory
+from utils.resultado_apontamento import normalizar_resultado_apontamento
 from orchestrators.smartsheet_dispatcher_temp import (
-    mapear_linha, recusa, normalizar_resultado, salvar_pendente,
+    mapear_linha, recusa, salvar_pendente, nao_tratado, tem_recusa_anterior, pode_processar,
     sincronizar_pendente, PENDENTES,
 )
+
+
+def falha_data_sem_salvar(dados):
+    motivo = str(dados.get('Motivo Recusa') or '').strip()
+    return (nao_tratado(dados)
+            and motivo.startswith('02.1 - Falha em seleção da data da jornada (')
+            and motivo.endswith('). Nenhum salvamento de marcação iniciado.'))
+
+
+def elegivel(dados, *, repetir_falhas_data=False):
+    if str(dados.get('Motivo Alteração')).strip().casefold() != '02.1 - apontamento ímpar':
+        return False
+    if repetir_falhas_data:
+        return falha_data_sem_salvar(dados)
+    return pode_processar(dados, apontamento=True)
 
 
 def validar_hora(valor):
@@ -37,7 +54,7 @@ def painel(total, inicio, running):
 
 class SmartsheetDispatcher:
     @staticmethod
-    def main(worker_id: int, total_workers: int = 1):
+    def main(worker_id: int, total_workers: int = 1, *, diagnostico=False, repetir_falhas_data=False):
         if total_workers < 1 or not 1 <= worker_id <= total_workers:
             raise ValueError('worker_id deve estar entre 1 e total_workers.')
         stop_requested = False
@@ -65,26 +82,41 @@ class SmartsheetDispatcher:
         total = 0
         inicio = datetime.now()
         driver = None
-        # Repete somente a sincronização de resultados já obtidos no portal.
+        selecionadas = []
+        pendencias = []
+        recusadas = falhas_data = 0
         for row in linhas:
             caminho = PENDENTES / f'{sheet_id}_{row.id}.json'
             if caminho.is_file():
+                pendencias.append(caminho)
+                continue
+            dados = mapear_linha(sheet, row)
+            if str(dados.get('Motivo Alteração')).strip().casefold() != '02.1 - apontamento ímpar':
+                continue
+            if nao_tratado(dados):
+                recusadas += 1
+                falhas_data += int(falha_data_sem_salvar(dados))
+            if elegivel(dados, repetir_falhas_data=repetir_falhas_data):
+                selecionadas.append(row)
+        print(f'[dispatcher_ai] Não Tratado: {recusadas} | '
+              f'Falhas na data antes de salvar: {falhas_data} | Pendências: {len(pendencias)} | '
+              f'Selecionadas: {len(selecionadas)}')
+        if diagnostico:
+            return
+        # A execução direcionada não altera resultados de outras linhas.
+        if not repetir_falhas_data:
+            for caminho in pendencias:
                 total += int(sincronizar_pendente(smart, sheet, caminho))
         painel(total, inicio, True)
         try:
-            for row in linhas:
+            for row in selecionadas:
                 if stop_requested:
                     break
-                dados = mapear_linha(sheet, row)
-                if dados.get('Status') is not None:
-                    continue
                 atual = smart.Sheets.get_row(sheet.id, row.id)
                 dados = mapear_linha(sheet, atual)
-                if dados.get('Status') is not None:
+                if not elegivel(dados, repetir_falhas_data=repetir_falhas_data):
                     continue
-                # Mantém o escopo original deste robô.
-                if str(dados.get('Motivo Alteração')).strip().lower() != '02.1 - apontamento ímpar':
-                    continue
+                reavaliacao = dados if tem_recusa_anterior(dados) else None
                 fase = 'validacao'
                 try:
                     hora = validar_hora(dados.get('Marcação/Entrada'))
@@ -104,7 +136,8 @@ class SmartsheetDispatcher:
                     servico = ApontamentoImpar(driver=driver, row_id=row.id,
                         sheet_id=sheet_id, token=token, data_registro=data,
                         hora_informada=hora, gerente_regional=dados.get('Gerente_Regional'))
-                    updates = normalizar_resultado(servico.adjust())
+                    updates = normalizar_resultado_apontamento(
+                        servico.adjust(reavaliar=reavaliacao is not None))
                 except Exception as exc:
                     traceback.print_exc()
                     if fase == 'validacao':
@@ -114,7 +147,7 @@ class SmartsheetDispatcher:
                             'Tratamento não confirmado; conferir o ponto antes de repetir.')
                 print(f'[dispatcher_ai] Linha {row.row_number} | Resultado: {updates}')
                 # Falha da API encerra o ciclo preservando o resultado para replay.
-                caminho = salvar_pendente(sheet_id, row.id, updates)
+                caminho = salvar_pendente(sheet_id, row.id, updates, reavaliacao=reavaliacao)
                 total += int(sincronizar_pendente(smart, sheet, caminho))
                 painel(total, inicio, True)
         finally:
@@ -128,6 +161,11 @@ class SmartsheetDispatcher:
 
 
 if __name__ == '__main__':
-    import sys
-    SmartsheetDispatcher.main(int(sys.argv[1]) if len(sys.argv) > 1 else 1,
-                             int(sys.argv[2]) if len(sys.argv) > 2 else 1)
+    parser = argparse.ArgumentParser(description='Processamento de apontamento ímpar (02.1).')
+    parser.add_argument('worker_id', type=int, nargs='?', default=1)
+    parser.add_argument('total_workers', type=int, nargs='?', default=1)
+    parser.add_argument('--diagnostico', action='store_true',
+                        help='Apenas conta as linhas, sem abrir o portal ou escrever na planilha.')
+    parser.add_argument('--repetir-falhas-data', action='store_true',
+                        help='Somente falhas na seleção da data sem início de salvamento.')
+    SmartsheetDispatcher.main(**vars(parser.parse_args()))

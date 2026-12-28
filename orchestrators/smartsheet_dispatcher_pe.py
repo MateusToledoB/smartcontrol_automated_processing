@@ -136,7 +136,7 @@ class SmartsheetDispatcher:
                 )
 
                 cr = dados_celulas.get("CR", None)
-                cr_number = str(cr[:5]).zfill(5)
+                cr_number = str(cr).strip()[:5].zfill(5) if cr else None
 
                 observacao = dados_celulas.get("Observação", None)
                 observacao = "Sem justificativa" if observacao is None else observacao

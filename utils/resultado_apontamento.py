@@ -1,5 +1,7 @@
 """Mensagens e confirmação do 02.1. Não executa nem repete salvamentos."""
 
+from datetime import datetime, time, timedelta
+
 NOTIFICACAO = '//*[@id="top_pad_div"]/div/div/div[1]/span'
 
 
@@ -26,7 +28,69 @@ def recusa_apontamento(motivo):
             {"column": "Motivo Recusa", "value": motivo}]
 
 
+def conferir_batidas(driver, total, data_jornada, *, nova=None, hora_informada=None):
+    """Relê a jornada no portal antes de reenviar ou confirmar um ajuste recusado."""
+    from selenium.webdriver.common.by import By
+
+    jornadas = driver.find_elements(By.ID, "data_jornada")
+    if jornadas and jornadas[0].get_attribute("value") != data_jornada:
+        return recusa_apontamento("02.1 - A data aberta no portal difere da jornada solicitada.")
+    tabela = driver.find_element(By.XPATH, '//*[@id="marcacoes_jornada_div"]/table/tbody')
+    linhas = tabela.find_elements(By.TAG_NAME, "tr")
+    if len(linhas) != total + 5:
+        return recusa_apontamento("02.1 - As batidas mudaram durante a conferência. Verificar o ponto.")
+
+    inicio = datetime.strptime(data_jornada, "%d/%m/%Y").date()
+    batidas = set()
+    for linha in linhas[1:total + 1]:
+        data = linha.find_element(By.XPATH, "./td[2]").get_attribute("innerText").strip()
+        hora = linha.find_element(By.XPATH, "./td[3]").get_attribute("innerText").strip()
+        dia = datetime.strptime(data, "%d/%m/%Y").date()
+        if dia not in (inicio, inicio + timedelta(days=1)):
+            return recusa_apontamento("02.1 - Batida fora das datas da jornada. Verificar o ponto.")
+        batidas.add((dia, time.fromisoformat(hora).strftime("%H:%M")))
+    if nova is not None:
+        data, hora = nova
+        if (datetime.strptime(data, "%d/%m/%Y").date(), hora[:5]) in batidas:
+            return recusa_apontamento(
+                f"02.1 - Marcação de {data} às {hora[:5]} já registrada. A jornada continua ímpar.")
+    elif isinstance(hora_informada, time) and not any(
+            hora == hora_informada.strftime("%H:%M") for _, hora in batidas):
+        return recusa_apontamento(
+            f"02.1 - Jornada com {total} batidas, mas o horário informado não foi encontrado.")
+    return None
+
+
+def normalizar_resultado_apontamento(updates):
+    """Preserva o motivo do 02.1 mesmo se o serviço omitir o status."""
+    valores = {u["column"]: normalizar_texto(u.get("value"))
+               for u in (updates or []) if isinstance(u, dict) and "column" in u}
+    status = valores.get("Status", "")
+    if status == "Tratado":
+        return [{"column": "Status", "value": "Tratado"},
+                {"column": "Motivo Recusa", "value": ""}]
+
+    motivo = valores.get("Motivo Recusa")
+    if motivo:
+        return recusa_apontamento(motivo)
+
+    if not updates:
+        detalhe = "O robô não retornou o resultado do ajuste."
+    elif not status:
+        detalhe = "O robô não informou o status do ajuste."
+    elif status.casefold() == "não tratado":
+        detalhe = "O robô recusou o ajuste sem informar o motivo."
+    else:
+        detalhe = f"Status do ajuste não reconhecido ({status})."
+    return recusa_apontamento(f"02.1 - {detalhe} Conferir o ponto antes de repetir.")
+
+
 def falha_apontamento(fase, tipo, salvamento_iniciado):
+    if salvamento_iniciado and fase == "confirmação do salvamento" and tipo == "TimeoutException":
+        return recusa_apontamento(
+            "02.1 - Tempo esgotado ao aguardar a resposta do portal após clicar em Salvar. "
+            "Conferir o ponto antes de repetir."
+        )
     complemento = ("Conferir o ponto antes de repetir." if salvamento_iniciado
                    else "Nenhum salvamento de marcação iniciado.")
     return recusa_apontamento(f"02.1 - Falha em {fase} ({tipo}). {complemento}")

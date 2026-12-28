@@ -11,7 +11,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from utils.selenium_utils import SeleniumUtils
 from utils.time_utils import TimeUtils
 from utils.resultado_apontamento import (
-    aguardar_notificacao, notificacoes_visiveis,
+    aguardar_notificacao, notificacoes_visiveis, conferir_batidas,
     recusa_apontamento, falha_apontamento,
 )
 
@@ -24,7 +24,7 @@ class ApontamentoImparTemp:
         self.data_registro = data_registro
         self.hora_informada = hora_informada
 
-    def adjust(self):
+    def adjust(self, *, reavaliar=False):
         updates = []
         fase = "abertura do editor"
         salvamento_iniciado = False
@@ -61,6 +61,13 @@ class ApontamentoImparTemp:
             total_batidas = row_count - 5
 
             # print(total_batidas)
+
+            if reavaliar and total_batidas in (2, 4, 6):
+                fase = "conferência das batidas existentes"
+                divergencia = conferir_batidas(
+                    self.driver, total_batidas, self.data_registro, hora_informada=self.hora_informada)
+                if divergencia:
+                    return divergencia
 
             match total_batidas:
                 case 1 | 3:
@@ -176,6 +183,13 @@ class ApontamentoImparTemp:
                             botao_salvar = WebDriverWait(self.driver, 10).until(
                                 EC.element_to_be_clickable((By.XPATH, "(//*[@title='Salvar'])[3]"))
                             )
+                            if reavaliar:
+                                fase = "conferência da marcação antes de salvar"
+                                divergencia = conferir_batidas(
+                                    self.driver, total_batidas, self.data_registro,
+                                    nova=(data_escrever, horario_escrever))
+                                if divergencia:
+                                    return divergencia
                             anteriores = notificacoes_visiveis(self.driver)
                             fase = "salvamento da marcação"
                             salvamento_iniciado = True
@@ -317,6 +331,6 @@ class ApontamentoImparTemp:
                     pass
             return falha_apontamento(fase, type(exc).__name__, salvamento_iniciado)
 
-        if not any(u.get("column") == "Status" for u in updates):
+        if not updates:
             return falha_apontamento(fase, "resultado ausente", salvamento_iniciado)
         return updates

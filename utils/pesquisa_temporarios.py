@@ -1,9 +1,12 @@
 """Pesquisa de Temporários: sincronização da tela, sem salvar tratamentos."""
+import time
+
 from selenium.common.exceptions import (
     ElementClickInterceptedException, NoSuchElementException,
     NoSuchFrameException, StaleElementReferenceException,
 )
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -31,6 +34,27 @@ def aguardar_livre(driver, timeout=30):
                 debounce <= 0 && (!jq || Number(jq.active || 0) === 0);
         """)
     WebDriverWait(driver, timeout).until(livre)
+
+
+def selecionar_data_jornada(driver, data):
+    """Seleciona a jornada no editor do ponto sem clicar sob o calendário."""
+    espera = WebDriverWait(driver, 30)
+    campo = (By.ID, 'data_jornada')
+    carregando = (By.XPATH, "//*[@data-text='Aguarde...']")
+    espera.until(EC.invisibility_of_element_located(carregando))
+    aguardar_livre(driver)
+    entrada = espera.until(EC.element_to_be_clickable(campo))
+    driver.execute_script("""
+        const campo = arguments[0];
+        campo.focus();
+        campo.value = arguments[1];
+    """, entrada, data)
+    entrada.send_keys(Keys.TAB)
+    time.sleep(2)
+    espera.until(EC.invisibility_of_element_located(carregando))
+    aguardar_livre(driver)
+    if espera.until(EC.visibility_of_element_located(campo)).get_attribute('value') != data:
+        raise ValueError("O portal não manteve a data da jornada solicitada.")
 
 
 def clicar(driver, xpath, javascript=False, timeout=30):

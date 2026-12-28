@@ -1,19 +1,31 @@
-from utils.pesquisa_temporarios import abrir_editor_pe
-import datetime as dt
-from datetime import datetime, timedelta
+from datetime import timedelta
 import re
-import time
-import traceback
 
+from selenium.common.exceptions import (
+    ElementClickInterceptedException, NoSuchElementException,
+    StaleElementReferenceException, TimeoutException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from infrastructure.smartsheet.smartsheet_client import SmartsheetClient
-from infrastructure.notifications.teams_webhook_client import TeamsWebhookClient
 from services.treatment_rules import TreatmentRules
-from services.treatment_rules import TreatmentRules
+from utils.pesquisa_temporarios import (
+    abrir_editor_pe, aguardar_livre, clicar, selecionar_data_jornada,
+)
+from utils.resultado_apontamento import notificacoes_visiveis
 from utils.selenium_utils import SeleniumUtils
+
+
+def _resultado(status, motivo=""):
+    return [{"column": "Status", "value": status},
+            {"column": "Motivo Recusa", "value": motivo}]
+
+
+def _recusa(motivo):
+    return _resultado("Não Tratado", motivo)
+
 
 class FaltaAbono:
     def __init__(self, driver, row_id, sheet_id, token, data_registro, classificacao_falta_lancado, cr_number, df_cr, observacao, gerente_regional):
@@ -22,7 +34,7 @@ class FaltaAbono:
         self.sheet_id = sheet_id
         self.token = token
         self.data_registro = data_registro
-        self.classificacao_falta_lancado = classificacao_falta_lancado 
+        self.classificacao_falta_lancado = classificacao_falta_lancado
         self.cr_number = cr_number
         self.df_cr = df_cr
         self.observacao = observacao
@@ -50,249 +62,174 @@ class FaltaAbono:
         duracao = timedelta(hours=int(horas), minutes=int(minutos))
         return -duracao if sinal == "-" else duracao
 
-    def adjust(self):
-        updates = []
-        try:
-            classificacao_fata = FaltaAbono.dict_classificacao_fata[self.classificacao_falta_lancado.strip().lower()]
-            abrir_editor_pe(self.driver)
-            time.sleep(1)
-            WebDriverWait(self.driver, 200).until(
-                EC.invisibility_of_element_located((By.ID, "sc-loading-div"))
-            )
-            time.sleep(1)  
-            SeleniumUtils.iframe_acess(self.driver,'//*[@id="v-app-div"]/div[1]/div/div/div[2]/div/iframe')
-            time.sleep(1)       
-            campo_data = self.driver.find_element(By.XPATH, '//*[@id="data_jornada"]')
-            self.driver.execute_script("arguments[0].value = arguments[1];", campo_data, self.data_registro)
-            time.sleep(0.2)
-            WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.XPATH, '//*[@id="data_jornada"]'))
-            ).click()
-            time.sleep(0.2)
-            WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.XPATH, "//*[text()='Data da jornada :']"))
-            ).click()
-            time.sleep(2)
-            WebDriverWait(self.driver, 200).until(
-                EC.invisibility_of_element_located((By.ID, "sc-loading-div"))
-            )
-            time.sleep(1)
+    JUSTIFICATIVAS_ACEITAS = {
+        "Acompanhamento de Menores", "Atestado Médico", "Atestado Odontológico",
+        "Licença Paternidade", "Licença Casamento", "Licença Óbito", "Atestado",
+        "Calamidade", "Certidão Eleitoral", "Compensada com HE", "Doação de Sangue",
+        "Eleição - Votação", "Licença", "Serviço Militar/Alistamento",
+    }
+    GERENTES_COM_INTERVALO = {
+        "AYRTON BRUNO DA CRUZ RIBEIRO", "JEFFERSON GUSTAVO DA SILVA", "WILLIAN ROBERTO DE OLIVEIRA",
+    }
+    RADIO_DISPENSA = ("//input[@type='radio' and "
+                      "normalize-space(following-sibling::text()[1])='Dispensa / suspensão']")
+    SALVAR = "//*[@id='motivo_abonar']/following::*[@title='Salvar'][1]"
+    FECHADO = "//span[@title='Fechado']//img[@src='/smartgps/images/bt_travar_d.png']"
 
-            lancamento_registrado = SeleniumUtils.verifica_lancamento(self.driver)
-            
-            if lancamento_registrado:
-                if lancamento_registrado == classificacao_fata or lancamento_registrado in [
-                                                    "Acompanhamento de Menores",
-                                                    "Atestado Médico",
-                                                    "Atestado Odontológico",
-                                                    "Licença Paternidade",
-                                                    "Licença Casamento",
-                                                    "Licença Óbito",
-                                                    "Atestado",
-                                                    "Calamidade",
-                                                    "Certidão Eleitoral",
-                                                    "Compensada com HE",
-                                                    "Doação de Sangue",
-                                                    "Eleição - Votação",
-                                                    "Licença",
-                                                    "Serviço Militar/Alistamento"
-                                                ]:
-                    updates.append({"column": "Status", "value": "Tratado"})
-                    updates.append({"column": "Motivo Recusa", "value": lancamento_registrado})
-                else:
-                    
-                    updates.append({"column": "Status", "value": "Não Tratado"})
-                    updates.append({"column": "Motivo Recusa", "value": "Lançamento Justificativa divergente"})
-                fim = time.time()
-                return updates
-            else:
-                pass
+    def _registrada(self, motivo):
+        # As opções vêm exclusivamente da tabela de classificações do robô.
+        return any(e.is_displayed() for e in self.driver.find_elements(
+            By.XPATH, f"//td[normalize-space(text())='{motivo}']"))
 
-            horario_contratual_colaborador     =  self.driver.find_element(By.XPATH,'//*[@selected="selected"]')
-            horario_contratual_colaborador_str = horario_contratual_colaborador.get_attribute("innerText")
+    def _confirmar_abono(self, motivo, anteriores):
+        def confirmado(driver):
+            if self._registrada(motivo):
+                return True
+            novas = notificacoes_visiveis(driver) - anteriores
+            textos = {texto for _, texto in novas}
+            return textos in ({"Registro realizado com sucesso"}, {"Registros salvos com sucesso"})
 
-            if horario_contratual_colaborador_str == "FOLGA":
-                updates.append({"column": "Status", "value": "Não Tratado"})
-                updates.append({"column": "Motivo Recusa", "value": "Dia de folga"})
-                return updates
-            
-            elemento_tempo_falta = self.driver.find_element(By.XPATH, "//font[@color='red']")
-                
-            texto_tempo_falta = elemento_tempo_falta.text.strip() 
-            # #print(f'Tempo de falta: {texto_tempo_falta}')
-            if texto_tempo_falta == '':
-                updates.append({"column": "Status", "value": "Não Tratado"})
-                updates.append({"column": "Motivo Recusa", "value": "Sem tempo de falta gerado"})
-                return updates
-            
-            tempo_falta_obj = self._ler_duracao_falta(texto_tempo_falta)
-            tempo_limite = timedelta(hours=3)
+        WebDriverWait(self.driver, 20, ignored_exceptions=(StaleElementReferenceException,)).until(
+            confirmado, "O portal não confirmou a justificativa.")
+        aguardar_livre(self.driver)
 
-            # O sinal representa o saldo; a observação depende da duração da falta.
-            if abs(tempo_falta_obj) > tempo_limite:
-                lancar_observacao_falta = True
-            else:
-                lancar_observacao_falta = False
-
-            trs = self.driver.find_elements(
-                By.XPATH,
-                '//td[normalize-space()="Incluído"]/ancestor::tr/following-sibling::tr[following-sibling::tr/td[normalize-space()="Carga horária :"]]'
-            )
-            total_batidas = len(trs)
-
-            if classificacao_fata == "Hora Justificada Empresa":
-                if total_batidas  == 1:
-                    updates.append({"column": "Status", "value": "Não Tratado"})
-                    updates.append({"column": "Motivo Recusa", "value": "Batida impar"})
-                    return updates
-                elif total_batidas  == 0:
-                    if SmartsheetClient.return_validation_cr(self.df_cr, self.cr_number, "dia") == "NÃO":
-                        updates.append({"column": "Status", "value": "Não Tratado"})
-                        updates.append({"column": "Motivo Recusa", "value": "CR não autorizado"})
-                        return updates
-
-                    time.sleep(3)
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, "//*[@id='motivo_abonar']"))
-                    ).click()
-   
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, f"//*[@id='motivo_abonar']//*[normalize-space(text())='Dia Justificado Empresa']"))
-                    ).click()
-           
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, "//*[@id='motivo_abonar']/following::*[@title='Salvar'][1]"))
-                    ).click()
-                    time.sleep(3)
-
-                    if lancar_observacao_falta:    
-                        response_records_observation = TreatmentRules.records_observation(self.driver, self.observacao, self.data_registro, updates)
-                        if response_records_observation:
-                            return response_records_observation
-                        
-                    updates.append({"column": "Status", "value": "Tratado"})
-                    return updates
-                elif total_batidas > 4:
-                    updates.append({"column": "Status", "value": "Não Tratado"})
-                    updates.append({"column": "Motivo Recusa", "value": "Mais de 4 batidas"})
-                    return updates
-                
-                elif total_batidas == 2:
-                    if SmartsheetClient.return_validation_cr(self.df_cr, self.cr_number, "hora") == "NÃO":
-                        updates.append({"column": "Status", "value": "Não Tratado"})
-                        updates.append({"column": "Motivo Recusa", "value": "CR não autorizado"})
-                        return updates
-                    
-                    # print(f'Lancar obs: {lancar_observacao_falta}')
-                    time.sleep(1)
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, "//*[@id='motivo_abonar']"))
-                    ).click()
-                    time.sleep(1)  
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, f"//*[@id='motivo_abonar']//*[normalize-space(text())='{classificacao_fata}']"))
-                    ).click()
-                    time.sleep(1)
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, "//*[@id='motivo_abonar']/following::*[@title='Salvar'][1]"))
-                    ).click()
-
-                    time.sleep(3)
-
-                    if self.gerente_regional.strip().upper() in ["AYRTON BRUNO DA CRUZ RIBEIRO", "JEFFERSON GUSTAVO DA SILVA", "WILLIAN ROBERTO DE OLIVEIRA"]:
-
-                        lancamento_intervalo = TreatmentRules.check_interval_launch(self.driver, self.data_registro)
-
-                        if lancamento_intervalo == False:
-                            updates.append({"column": "Status", "value": "Não Tratado"})
-                            updates.append({"column": "Motivo Recusa", "value": "Erro ao lançar intervalo para ch > 6h"})
-                            return updates
-                    
-                    updates.append({"column": "Status", "value": "Tratado"})
-
-                    if lancar_observacao_falta:    
-                        response_records_observation = TreatmentRules.records_observation(self.driver, self.observacao, self.data_registro, updates)
-                        if response_records_observation:
-                            return response_records_observation
-                        
-                    return updates  
-            match total_batidas:
-                case 0 | 2 | 4:
-                    if classificacao_fata == "Integração Cliente" and total_batidas > 0:
-                        updates.append({"column": "Status", "value": "Não Tratado"})
-                        updates.append({"column": "Motivo Recusa", "value": "Batida realizada em integração"})
-                        return updates
-                    
-                    if classificacao_fata == "Capacitação Teórica" and total_batidas > 0:
-                        updates.append({"column": "Status", "value": "Não Tratado"})
-                        updates.append({"column": "Motivo Recusa", "value": "Batida realizada em dia de curso"})
-                        return updates
-                    
-                    if classificacao_fata in ["Suspensão", "Falta", "Atrasos", "Abandono"]:
-                        try:
-                            WebDriverWait(self.driver, 10).until(
-                                EC.element_to_be_clickable((By.XPATH, "//input[@type='radio' and normalize-space(following-sibling::text()[1])='Dispensa / suspensão']"))
-                            ).click()
-                        except:
-                            self.driver.execute_script("document.documentElement.scrollTop = document.documentElement.scrollHeight")
-                            WebDriverWait(self.driver, 10).until(
-                                EC.element_to_be_clickable((By.XPATH, "//input[@type='radio' and normalize-space(following-sibling::text()[1])='Dispensa / suspensão']"))
-                            ).click()
-                    time.sleep(1)
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, "//*[@id='motivo_abonar']"))
-                    ).click()
-                    time.sleep(1)  
-                    try:
-                        WebDriverWait(self.driver, 10).until(
-                            EC.element_to_be_clickable((By.XPATH, f"//*[@id='motivo_abonar']//*[normalize-space(text())='{classificacao_fata}']"))
-                        ).click()
-                    except Exception as e:
-                        updates.append({"column": "Status", "value": "Não Tratado"})
-                        updates.append({"column": "Motivo Recusa", "value": "Não foi possivel lançar a justificativa"})
-                        return updates
-                    time.sleep(1)
-                    WebDriverWait(self.driver, 10).until(
-                        EC.element_to_be_clickable((By.XPATH, "//*[@id='motivo_abonar']/following::*[@title='Salvar'][1]"))
-                    ).click()
-                    time.sleep(3)
-
-                    if lancar_observacao_falta: 
-                        try:   
-                            response_records_observation = TreatmentRules.records_observation(self.driver, self.observacao, self.data_registro, updates)
-                            if response_records_observation:
-                                return response_records_observation
-                        except:
-                            pass
-                        
-                    updates.append({"column": "Status", "value": "Tratado"})
-                    return updates
-
-                case 1 | 3 | 5:
-                    updates.append({"column": "Status", "value": "Não Tratado"})
-                    updates.append({"column": "Motivo Recusa", "value": "Batida impar."})
-                    return updates
-
-                case 6 | 7 | 8:
-                    updates.append({"column": "Status", "value": "Não Tratado"})
-                    updates.append({"column": "Motivo Recusa", "value": "Excesso de batidas"})
-                    return updates
-                
-        except Exception as e:
-            time.sleep(3)
-            xpath_fechado = "//span[@title='Fechado']//img[@src='/smartgps/images/bt_travar_d.png']"
-            # find_elements não lança erro quando não acha: retorna lista vazia.
+    def _falha(self, fase, erro, salvamento_iniciado):
+        tipo = type(erro).__name__
+        print(f"[abono] Linha {self.row_id} | Etapa: {fase} | {tipo} | "
+              f"Salvamento iniciado: {salvamento_iniciado}", flush=True)
+        if not salvamento_iniciado:
             try:
-                campo_cadeado = self.driver.find_elements(By.XPATH, xpath_fechado)
+                if any(e.is_displayed() for e in self.driver.find_elements(By.XPATH, self.FECHADO)):
+                    return _recusa("ponto fechado")
             except Exception:
-                campo_cadeado = []
-            motivo = "ponto fechado" if campo_cadeado else "erro não mapeado"
-            updates = [u for u in updates if u.get("column") not in ("Status", "Motivo Recusa")]
-            updates.append({"column": "Status", "value": "Não Tratado"})
-            updates.append({"column": "Motivo Recusa", "value": motivo})
-            return updates
+                # Uma sessão encerrada também impede a consulta ao cadeado.
+                pass
+        if isinstance(erro, TimeoutException):
+            detalhe = "Tempo esgotado"
+        elif isinstance(erro, ElementClickInterceptedException):
+            detalhe = "Clique bloqueado no portal"
+        elif isinstance(erro, NoSuchElementException):
+            detalhe = "Campo ou opção não encontrado no portal"
+        elif isinstance(erro, StaleElementReferenceException):
+            detalhe = "A tela mudou durante a operação"
+        elif isinstance(erro, ValueError) and fase == "ler o tempo de falta":
+            detalhe = "Duração inválida, esperado HH:MM"
+        else:
+            detalhe = "Falha"
+        aviso = ("Conferir o ponto antes de repetir." if salvamento_iniciado
+                 else "Nenhum salvamento iniciado.")
+        return _recusa(f"{detalhe} ao {fase} ({tipo}). {aviso}")
 
-        return updates
+    def adjust(self):
+        fase = "validar a classificação da falta"
+        salvamento_iniciado = False
+        try:
+            chave = str(self.classificacao_falta_lancado or "").strip().casefold()
+            classificacao = self.dict_classificacao_fata.get(chave)
+            if not classificacao:
+                return _recusa("Classificação da falta ausente ou não reconhecida.")
+
+            fase = "abrir o editor de ponto"
+            abrir_editor_pe(self.driver)
+            aguardar_livre(self.driver)
+            fase = "acessar o formulário da jornada"
+            espera = WebDriverWait(self.driver, 20)
+            espera.until(EC.frame_to_be_available_and_switch_to_it(
+                (By.XPATH, '//*[@id="v-app-div"]/div[1]/div/div/div[2]/div/iframe')))
+            fase = "selecionar a data da jornada"
+            selecionar_data_jornada(self.driver, self.data_registro)
+
+            fase = "conferir a justificativa existente"
+            lancamento = SeleniumUtils.verifica_lancamento(self.driver)
+            if not lancamento and self._registrada(classificacao):
+                lancamento = classificacao
+            if lancamento:
+                if lancamento == classificacao or lancamento in self.JUSTIFICATIVAS_ACEITAS:
+                    return _resultado("Tratado", lancamento)
+                return _recusa("Lançamento Justificativa divergente")
+
+            fase = "ler o horário contratual"
+            horario = espera.until(EC.presence_of_element_located((By.XPATH, '//*[@selected="selected"]')))
+            if horario.get_attribute("innerText").strip() == "FOLGA":
+                return _recusa("Dia de folga")
+
+            fase = "ler o tempo de falta"
+            falta = espera.until(EC.presence_of_element_located((By.XPATH, "//font[@color='red']")))
+            duracao = falta.text.strip()
+            if not duracao:
+                return _recusa("Sem tempo de falta gerado")
+            observar = abs(self._ler_duracao_falta(duracao)) > timedelta(hours=3)
+
+            fase = "contar as batidas da jornada"
+            espera.until(EC.presence_of_element_located((By.ID, "marcacoes_jornada_div")))
+            total = len(self.driver.find_elements(
+                By.XPATH, '//td[normalize-space()="Incluído"]/ancestor::tr/following-sibling::tr'
+                '[following-sibling::tr/td[normalize-space()="Carga horária :"]]'))
+            liberado = classificacao == "Hora Justificada Empresa"
+            if liberado and total > 4:
+                return _recusa("Mais de 4 batidas")
+            if total > 5:
+                return _recusa("Excesso de batidas")
+            if total % 2:
+                return _recusa("Batida impar" if liberado and total == 1 else "Batida impar.")
+            if total and classificacao == "Integração Cliente":
+                return _recusa("Batida realizada em integração")
+            if total and classificacao == "Capacitação Teórica":
+                return _recusa("Batida realizada em dia de curso")
+
+            motivo = classificacao
+            if liberado and total in (0, 2):
+                fase = "validar a autorização do CR"
+                if not self.cr_number or not str(self.cr_number).isdigit():
+                    return _recusa("CR ausente ou inválido.")
+                tipo = "dia" if total == 0 else "hora"
+                if SmartsheetClient.return_validation_cr(self.df_cr, self.cr_number, tipo) == "NÃO":
+                    return _recusa("CR não autorizado")
+                if total == 0:
+                    motivo = "Dia Justificado Empresa"
+
+            if classificacao in {"Suspensão", "Falta", "Atrasos", "Abandono"}:
+                fase = "selecionar Dispensa / suspensão"
+                clicar(self.driver, self.RADIO_DISPENSA)
+                aguardar_livre(self.driver)
+
+            fase = f"selecionar a justificativa {motivo}"
+            espera.until(EC.presence_of_element_located((
+                By.XPATH, f"//*[@id='motivo_abonar']/option[normalize-space(.)='{motivo}']")))
+            campo = espera.until(EC.element_to_be_clickable((By.ID, "motivo_abonar")))
+            Select(campo).select_by_visible_text(motivo)
+            aguardar_livre(self.driver)
+            campo = espera.until(EC.element_to_be_clickable((By.ID, "motivo_abonar")))
+            if Select(campo).first_selected_option.text.strip() != motivo:
+                return _recusa(f"O portal não manteve a justificativa {motivo}. Nenhum salvamento iniciado.")
+
+            fase = "localizar o botão Salvar da justificativa"
+            salvar = espera.until(EC.element_to_be_clickable((By.XPATH, self.SALVAR)))
+            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", salvar)
+            anteriores = notificacoes_visiveis(self.driver)
+            fase = "salvar a justificativa"
+            salvamento_iniciado = True
+            salvar.click()  # Nunca repetir o clique em caso de falha de confirmação.
+            fase = "confirmar a justificativa no portal"
+            self._confirmar_abono(motivo, anteriores)
+
+            if (liberado and total == 2
+                    and str(self.gerente_regional or "").strip().upper() in self.GERENTES_COM_INTERVALO):
+                fase = "lançar o intervalo após o abono"
+                if TreatmentRules.check_interval_launch(self.driver, self.data_registro) is False:
+                    return _recusa("Erro ao lançar intervalo para ch > 6h. Conferir o ponto antes de repetir.")
+
+            if observar:
+                fase = "registrar a observação da falta acima de 3h"
+                updates = []
+                retorno = TreatmentRules.records_observation(
+                    self.driver, self.observacao, self.data_registro, updates)
+                if retorno or updates:
+                    return _recusa("Abono confirmado, mas a observação da falta acima de 3h não foi confirmada. "
+                                   "Conferir o ponto antes de repetir.")
+            return _resultado("Tratado")
+        except Exception as exc:
+            return self._falha(fase, exc, salvamento_iniciado)
 
 
 

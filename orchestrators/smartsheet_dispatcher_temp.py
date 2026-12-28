@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from services.temporarios.problema_no_equipamento.falta_abono_temp import FaltaA
 from services.temporarios.apontamento_impar.apontamento_impar_temp import ApontamentoImparTemp
 from services.temporarios.problema_no_equipamento.falta_com_desconto_bh_temp import FaltaDescontoBHTemp
 from utils.driver_factory import DriverFactory
+from utils.resultado_apontamento import normalizar_resultado_apontamento, normalizar_texto
 from utils.selenium_utils import SeleniumUtils
 from utils.pesquisa_temporarios import (
     ColaboradorNaoEncontrado, pesquisar_temporario, aguardar_livre,
@@ -106,13 +108,38 @@ def normalizar_resultado(updates):
     return [{'column': c, 'value': v} for c, v in valores.items()]
 
 
-def salvar_pendente(sheet_id, row_id, updates):
+def _assinatura_apontamento(dados):
+    # Usada só enquanto o envio está pendente, para não sobrescrever edições manuais.
+    campos = ('Motivo Alteração', 'Classificação da Falta', 'Data_do_Registro',
+              'Marcação/Entrada', 'Colaborador', 'Link1', 'Motivo Recusa')
+    if str(dados.get('Motivo Alteração')).strip().casefold() == '04.1 - faltas sem justificativa':
+        campos += ('CR', 'Gerente_Regional', 'Observação')
+    valores = [nao_tratado(dados)] + [dados.get(c) or '' for c in campos]
+    return hashlib.sha256(json.dumps(valores, default=str).encode()).hexdigest()
+
+
+def nao_tratado(dados):
+    return normalizar_texto(dados.get('Status')).casefold() in ('não tratado', 'nao tratado')
+
+
+def tem_recusa_anterior(dados):
+    # Também confere o ponto quando alguém já limpou o Status para reenfileirar.
+    return nao_tratado(dados) or (dados.get('Status') is None and bool(dados.get('Motivo Recusa')))
+
+
+def pode_processar(dados, *, apontamento):
+    return dados.get('Status') is None or (apontamento and nao_tratado(dados))
+
+
+def salvar_pendente(sheet_id, row_id, updates, *, reavaliacao=None):
     PENDENTES.mkdir(parents=True, exist_ok=True)
     destino = PENDENTES / f'{sheet_id}_{row_id}.json'
     # Um arquivo por linha permite que workers distintos gravem sem misturar resultados.
     temporario = destino.with_suffix(f'.{os.getpid()}.tmp')
-    temporario.write_text(json.dumps({'sheet_id': sheet_id, 'row_id': row_id,
-        'updates': updates}, ensure_ascii=False), encoding='utf-8')
+    item = {'sheet_id': sheet_id, 'row_id': row_id, 'updates': updates}
+    if reavaliacao is not None:
+        item['reavaliacao'] = _assinatura_apontamento(reavaliacao)
+    temporario.write_text(json.dumps(item, ensure_ascii=False), encoding='utf-8')
     os.replace(temporario, destino)
     return destino
 
@@ -123,9 +150,15 @@ def sincronizar_pendente(smart, sheet, caminho):
         raise ValueError('Resultado pendente pertence a outra planilha.')
     coluna_ids = {c.title: c.id for c in sheet.columns}
     atual = smart.Sheets.get_row(sheet.id, item['row_id'])
-    dados = {c.column_id: c.value for c in atual.cells}
-    # Não sobrescrever status preenchido por outro worker ou por uma pessoa.
-    if dados.get(coluna_ids['Status']) is not None:
+    dados = mapear_linha(sheet, atual)
+    # Uma reavaliação só pode atualizar a mesma recusa que originou a tentativa.
+    # Arquivos antigos e linhas novas continuam exigindo Status vazio.
+    anterior = item.get('reavaliacao')
+    if anterior:
+        confere = tem_recusa_anterior(dados) and _assinatura_apontamento(dados) == anterior
+    else:
+        confere = dados.get('Status') is None
+    if not confere:
         caminho.unlink(missing_ok=True)
         return False
     row = smartsheet.models.Row()
@@ -176,10 +209,12 @@ class SmartsheetDispatcher:
         start = indice * base + min(indice, resto)
         end = start + base + int(indice < resto)
         # Cada worker retoma somente as linhas de sua partição atual.
+        retomadas = set()
         for linha in sheet.rows[start:end]:
             caminho = PENDENTES / f'{sheet_id}_{linha.id}.json'
             if caminho.is_file():
                 total += int(sincronizar_pendente(smart, sheet, caminho))
+                retomadas.add(linha.id)
         inicio = datetime.now()
         enviar_painel(total, inicio, True)
         driver = None
@@ -190,18 +225,20 @@ class SmartsheetDispatcher:
                 if stop_requested:
                     break
                 dados = mapear_linha(sheet, linha)
-                if dados.get('Status') is not None:
+                if linha.id in retomadas or not pode_processar(
+                        dados, apontamento=escolher_rota(dados) == 'impar'):
                     continue
                 # Revalida status: o retrato inicial pode ter mudado após replay/manual.
                 atual = smart.Sheets.get_row(sheet.id, linha.id)
                 dados = mapear_linha(sheet, atual)
-                if dados.get('Status') is not None:
+                rota = escolher_rota(dados)
+                if not pode_processar(dados, apontamento=rota == 'impar'):
                     continue
+                reavaliacao = dados if rota == 'impar' and tem_recusa_anterior(dados) else None
                 fase = 'validacao'
                 updates = []
                 try:
                     cpf, data = preparar_dados(dados)
-                    rota = escolher_rota(dados)
                     print(f'[dispatcher_temp] Linha {linha.row_number} | Data {data} | Rota {rota}')
                     if rota is None:
                         updates = recusa('Classificação ou motivo não atendido pelo robô de Temporários.')
@@ -225,7 +262,11 @@ class SmartsheetDispatcher:
                         fase = 'tratamento'
                         # Somente o driver mudou desde a validação inicial dos argumentos.
                         servico.driver = driver
-                        updates = normalizar_resultado(servico.adjust())
+                        if rota == 'impar':
+                            updates = normalizar_resultado_apontamento(
+                                servico.adjust(reavaliar=reavaliacao is not None))
+                        else:
+                            updates = normalizar_resultado(servico.adjust())
                 except ColaboradorNaoEncontrado as exc:
                     updates = recusa(str(exc))
                 except ValueError as exc:
@@ -241,7 +282,7 @@ class SmartsheetDispatcher:
                     updates = recusa(f'Falha na etapa de {fase}: {type(exc).__name__}. {complemento}')
                 print(f'[dispatcher_temp] Linha {linha.row_number} | Resultado: {updates}')
                 # Fora do try da linha: falha de sincronização para o ciclo sem refazer o ponto.
-                caminho = salvar_pendente(sheet_id, linha.id, updates)
+                caminho = salvar_pendente(sheet_id, linha.id, updates, reavaliacao=reavaliacao)
                 total += int(sincronizar_pendente(smart, sheet, caminho))
                 enviar_painel(total, inicio, True)
                 if driver is not None and not login_confirmado:

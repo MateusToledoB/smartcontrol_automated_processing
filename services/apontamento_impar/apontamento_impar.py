@@ -9,9 +9,10 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from utils.selenium_utils import SeleniumUtils
+from utils.pesquisa_temporarios import selecionar_data_jornada
 from utils.time_utils import TimeUtils
 from utils.resultado_apontamento import (
-    aguardar_notificacao, notificacoes_visiveis,
+    aguardar_notificacao, notificacoes_visiveis, conferir_batidas,
     recusa_apontamento, falha_apontamento,
 )
 
@@ -31,7 +32,7 @@ class ApontamentoImpar:
         self.hora_informada = hora_informada
         self.gerente_regional = gerente_regional
 
-    def adjust(self):
+    def adjust(self, *, reavaliar=False):
         updates = []
         fase = "abertura do editor"
         salvamento_iniciado = False
@@ -51,27 +52,7 @@ class ApontamentoImpar:
             SeleniumUtils.iframe_acess(self.driver, '//*[@id="v-app-div"]/div[1]/div/div/div[2]/div/iframe')
             time.sleep(1)
             fase = "seleção da data da jornada"
-            campo_data = self.driver.find_element(By.XPATH, '//*[@id="data_jornada"]')
-            self.driver.execute_script("arguments[0].value = arguments[1];", campo_data, self.data_registro)
-            time.sleep(0.2)
-            WebDriverWait(self.driver, 200).until(
-                EC.invisibility_of_element_located((By.XPATH, "//*[@data-text='Aguarde...']"))
-            )
-            WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.XPATH, '//*[@id="data_jornada"]'))
-            ).click()
-            time.sleep(0.2)
-            WebDriverWait(self.driver, 200).until(
-                EC.invisibility_of_element_located((By.XPATH, "//*[@data-text='Aguarde...']"))
-            )
-            WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.XPATH, "//*[text()='Data da jornada :']"))
-            ).click()
-            time.sleep(2)
-            WebDriverWait(self.driver, 200).until(
-                EC.invisibility_of_element_located((By.XPATH, "//*[@data-text='Aguarde...']"))
-            )
-            time.sleep(2)
+            selecionar_data_jornada(self.driver, self.data_registro)
 
             lancamento_registrado = SeleniumUtils.verifica_lancamento(self.driver)
             
@@ -90,6 +71,13 @@ class ApontamentoImpar:
             element = self.driver.find_element(By.XPATH, element_xpath)
             row_count = len(element.find_elements(By.TAG_NAME, "tr"))
             total_batidas = int(row_count) - 5
+
+            if reavaliar and total_batidas in (2, 4, 6):
+                fase = "conferência das batidas existentes"
+                divergencia = conferir_batidas(
+                    self.driver, total_batidas, self.data_registro, hora_informada=self.hora_informada)
+                if divergencia:
+                    return divergencia
 
             match total_batidas:
                 case 1:
@@ -197,6 +185,13 @@ class ApontamentoImpar:
                             botao_salvar = WebDriverWait(self.driver, 10).until(
                                 EC.element_to_be_clickable((By.XPATH, "(//*[@title='Salvar'])[3]"))
                             )
+                            if reavaliar:
+                                fase = "conferência da marcação antes de salvar"
+                                divergencia = conferir_batidas(
+                                    self.driver, total_batidas, self.data_registro,
+                                    nova=(data_escrever, horario_escrever))
+                                if divergencia:
+                                    return divergencia
                             anteriores = notificacoes_visiveis(self.driver)
                             fase = "salvamento da marcação"
                             salvamento_iniciado = True
@@ -342,6 +337,6 @@ class ApontamentoImpar:
                     pass
             return falha_apontamento(fase, type(exc).__name__, salvamento_iniciado)
 
-        if not any(u.get("column") == "Status" for u in updates):
+        if not updates:
             return falha_apontamento(fase, "resultado ausente", salvamento_iniciado)
         return updates

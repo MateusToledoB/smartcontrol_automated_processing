@@ -1,3 +1,6 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from orchestrators import processamento as lote
 from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import patch
@@ -15,13 +18,15 @@ class TimeoutAbonoPETest(unittest.TestCase):
             'Data_do_Registro': '2026-12-19', 'Link1': 'https://example.invalid',
         }
         self.colunas = [Obj(title=nome, id=i) for i, nome in enumerate(self.dados, 1)]
-        self.enterContext(patch.object(pe, 'signal'))
-        self.enterContext(patch.object(pe, 'send_execution_mapping'))
-        self.enterContext(patch.object(pe, 'settings', Obj(SHEET_ID_PROBLEMA_NO_EQUIPAMENTO=42)))
-        self.enterContext(patch.object(pe.SmartsheetClient, 'return_df_crs'))
-        self.driver = self.enterContext(patch.object(pe.DriverFactory, 'create_browser_driver')).return_value
+        self.enterContext(patch.object(lote, 'signal'))
+        self.enterContext(patch.object(lote, 'PENDENTES', Path(self.enterContext(TemporaryDirectory()))))
+        self.enterContext(patch.object(pe, 'settings', Obj(SHEET_ID_PROBLEMA_NO_EQUIPAMENTO=42, SHEET_ID_EXCECOES_VALIDAS=43)))
+        self.enterContext(patch.object(pe.SmartsheetClient, 'return_df_crs',
+            return_value=Obj(columns=['CR', 'Hora Justificada Empresa', 'Dia Justificado Empresa'])))
+        self.driver = self.enterContext(patch.object(lote.DriverFactory, 'create_browser_driver')).return_value
         self.smart = self.enterContext(patch.object(smartsheet_client.smartsheet, 'Smartsheet')).return_value
         self.smart.Sheets.get_sheet.side_effect = self.planilha
+        self.smart.Sheets.get_row.side_effect = lambda sid, _: self.planilha(sid).rows[0]
         self.smart.Sheets.update_rows.return_value.message = 'SUCCESS'
         self.ajustar = self.enterContext(patch.object(pe.FaltaAbono, 'adjust'))
         self.conferir = self.enterContext(patch.object(pe.FaltaAbono, 'conferir_timeout_abertura'))
@@ -69,15 +74,34 @@ class TimeoutAbonoPETest(unittest.TestCase):
         self.conferir.assert_called_once_with()
         self.smart.Sheets.update_rows.assert_not_called()
 
-    def test_ignora_outros_resultados_e_rotas(self):
-        for campo, valor in [('Status', 'Tratado'), ('Motivo Recusa', 'ponto fechado'),
-                             ('Motivo Alteração', '09.1 - B.H. negativo'),
-                             ('Classificação da Falta', 'Problema no equipamento - Informar horário realizado')]:
-            with self.subTest(campo=campo), patch.dict(self.dados, {campo: valor}):
+    def test_ignora_tratados_e_status_manuais(self):
+        for status in ['Tratado', 'Em revisão']:
+            with self.subTest(status=status), patch.dict(self.dados, {'Status': status}):
                 pe.SmartsheetDispatcher.main(1)
         self.driver.get.assert_not_called()
         self.conferir.assert_not_called()
         self.ajustar.assert_not_called()
+
+    def test_reavalia_demais_recusas_sem_exigir_timeout(self):
+        self.dados['Motivo Recusa'] = 'ponto fechado'
+        self.ajustar.return_value = self.conferir.return_value
+        pe.SmartsheetDispatcher.main(1, somente_nao_tratados=True)
+        self.ajustar.assert_called_once_with()
+        self.conferir.assert_not_called()
+        self.smart.Sheets.update_rows.assert_called_once()
+
+    def test_reavalia_outras_rotas_sem_aplicar_regra_de_timeout(self):
+        for campo, valor, classe in [
+                ('Motivo Alteração', '09.1 - B.H. negativo', pe.FaltaDescontoBH),
+                ('Classificação da Falta', 'Problema no equipamento - Informar horário realizado',
+                 pe.InformarHorarioRealizado),
+                ('Classificação da Falta', 'Horário contratual Previsto (Problema no Equipamento)',
+                 pe.HorarioContratualPrevisto)]:
+            with patch.dict(self.dados, {campo: valor}), patch.object(classe, 'adjust') as ajuste:
+                ajuste.return_value = self.conferir.return_value
+                pe.SmartsheetDispatcher.main(1)
+                ajuste.assert_called_once_with()
+        self.conferir.assert_not_called()
 
     def test_linha_nova_mantem_fluxo_normal(self):
         self.dados.update({'Status': None, 'Motivo Recusa': None})

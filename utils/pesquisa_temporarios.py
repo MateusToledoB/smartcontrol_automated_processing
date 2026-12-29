@@ -3,7 +3,7 @@ import time
 
 from selenium.common.exceptions import (
     ElementClickInterceptedException, NoSuchElementException,
-    NoSuchFrameException, StaleElementReferenceException,
+    NoSuchFrameException, StaleElementReferenceException, WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -13,6 +13,10 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 class ColaboradorNaoEncontrado(RuntimeError):
     pass
+
+
+class PontoFechado(WebDriverException):
+    """A tabela de ponto está bloqueada para edição."""
 
 
 MENSAGEM_NAO_ENCONTRADO = (
@@ -25,9 +29,18 @@ def aguardar_livre(driver, timeout=30):
     """Espera o debounce do CPF, as consultas AJAX e a camada Aguarde."""
     def livre(d):
         return d.execute_script("""
-            const loaders = [...document.querySelectorAll('#sc-loading-div')];
-            const bloqueado = loaders.some(e => e.classList.contains('is-active') &&
-                e.getClientRects().length > 0);
+            // A troca de jornada também ativa o bloqueio da página que contém
+            // o editor. O campo pode já ter mudado com a tabela ainda antiga.
+            const ocupado = doc => [...doc.querySelectorAll('#sc-loading-div.is-active')]
+                .some(e => e.getClientRects().length > 0);
+            let bloqueado = ocupado(document);
+            if (window.parent !== window) {
+                try {
+                    bloqueado ||= ocupado(window.parent.document);
+                } catch (erro) {
+                    if (erro.name !== 'SecurityError') throw erro;
+                }
+            }
             const debounce = Number(window.countdown_numbercolaborador_id || 0);
             const jq = window.$j || window.jQuery;
             return document.readyState !== 'loading' && !bloqueado &&
@@ -175,6 +188,10 @@ def abrir_editor_pe(driver, timeout=60, *, aceitar_link=False):
     Na conferência, aceita também o link Editar da mesma célula se a imagem falhar.
     """
     link = '//*[@id="scroll_table_1"]/tbody/tr[3]/td[1]/a'
+    # O cabeçalho fechado e a ausência de editores distinguem o bloqueio
+    # da situação em que apenas alguns dias da tabela estão fechados.
+    bloqueio = ('//*[@id="scroll_table_1"][not(.//a[@title="Editar"])]'
+                '/tbody/tr[2]//span[@title="Fechado"]/img[@src="/smartgps/images/bt_travar_d.png"]')
 
     def tentar(d):
         try:
@@ -198,6 +215,8 @@ def abrir_editor_pe(driver, timeout=60, *, aceitar_link=False):
                 if len(elementos) == 1 and elementos[0].is_displayed() and elementos[0].is_enabled():
                     elementos[0].click()
                     return True
+                if not elementos and any(e.is_displayed() for e in d.find_elements(By.XPATH, bloqueio)):
+                    raise PontoFechado()
             return False
         except (StaleElementReferenceException, ElementClickInterceptedException,
                 NoSuchElementException, NoSuchFrameException):

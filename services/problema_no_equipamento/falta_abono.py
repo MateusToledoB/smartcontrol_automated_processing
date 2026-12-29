@@ -13,7 +13,7 @@ from selenium.webdriver.support.ui import Select, WebDriverWait
 from infrastructure.smartsheet.smartsheet_client import SmartsheetClient
 from services.treatment_rules import TreatmentRules
 from utils.pesquisa_temporarios import (
-    abrir_editor_pe, aguardar_livre, clicar, selecionar_data_jornada,
+    PontoFechado, abrir_editor_pe, aguardar_livre, clicar, selecionar_data_jornada,
 )
 from utils.resultado_apontamento import conferir_batidas, notificacoes_visiveis
 from utils.selenium_utils import SeleniumUtils
@@ -282,6 +282,8 @@ class FaltaAbono:
                     return _recusa("Abono confirmado, mas a observação da falta acima de 3h não foi confirmada. "
                                    "Conferir o ponto antes de repetir.")
             return _resultado("Tratado")
+        except PontoFechado:
+            return _recusa("ponto fechado")
         except Exception as exc:
             return self._falha(fase, exc, salvamento_iniciado)
 

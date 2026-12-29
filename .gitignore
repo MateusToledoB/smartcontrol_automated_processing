@@ -13,3 +13,7 @@ wheels/
 .env
 .env.*
 !.env.example
+
+# Resultados e identificadores de linhas locais
+/storage/temporarios_pendentes/
+/storage/lote_*/

@@ -1,3 +1,5 @@
+from functools import partial
+
 import smartsheet
 import pandas as pd
 from core.settings import settings
@@ -6,6 +8,14 @@ class SmartsheetClient:
     SMARTSHEET_TOKEN = settings.SMARTSHEET_TOKEN
     
     @staticmethod
+    def criar_cliente(token):
+        smart = smartsheet.Smartsheet(token, max_retry_time=10)
+        # O SDK chama Session.send sem timeout, inclusive ao reler uma única linha.
+        smart._session.send = partial(smart._session.send, timeout=(10, 60))
+        smart.errors_as_exceptions(True)
+        return smart
+
+    @staticmethod
     def setup_smartsheet(sheet_id):
         #comc chamar setup_smartsheet
         #EX: sheet, rows, token, sheet_id, smart = setup_smartsheet('id_aqui')
@@ -13,7 +23,7 @@ class SmartsheetClient:
         # Token de acesso da API Smartsheet
         token = SmartsheetClient.SMARTSHEET_TOKEN
         # Conecta à API
-        smart = smartsheet.Smartsheet(token)
+        smart = SmartsheetClient.criar_cliente(token)
         # Id da planilha Smartsheet
         sheet_id = sheet_id
         # Assume valores da Planilha 
@@ -25,7 +35,7 @@ class SmartsheetClient:
     def update_smartsheet(column_title, cell_value, row_id, sheet_id, token):
         # Declara max_rows como global para acessá-lo dentro da função
             
-            smart = smartsheet.Smartsheet(token)
+            smart = SmartsheetClient.criar_cliente(token)
             sheet = smart.Sheets.get_sheet(sheet_id)
             # Encontra o ID da coluna com o título fornecido
             column_id = [col.id for col in sheet.columns if col.title == column_title][0]
@@ -44,8 +54,8 @@ class SmartsheetClient:
             response = smart.Sheets.update_rows(sheet_id, [updated_row])
             
             # Verifica se a atualização foi bem-sucedida
-            while response.message != 'SUCCESS':
-                response = smart.Sheets.update_rows(sheet_id, [updated_row])
+            if response.message != 'SUCCESS':
+                raise RuntimeError('Smartsheet não confirmou a atualização da linha.')
 
     @staticmethod
     def add_update(updates: list, column_title: str, cell_value):
@@ -60,7 +70,7 @@ class SmartsheetClient:
 
     @staticmethod
     def update_bulk(all_updates, sheet_id):
-        smart = smartsheet.Smartsheet(SmartsheetClient.SMARTSHEET_TOKEN)
+        smart = SmartsheetClient.criar_cliente(SmartsheetClient.SMARTSHEET_TOKEN)
         sheet = smart.Sheets.get_sheet(sheet_id)
 
         # Mapeia nome da coluna -> column_id
@@ -136,7 +146,7 @@ class SmartsheetClient:
         sheet_id = settings.SHEET_ID_EXCECOES_VALIDAS
 
         # Inicializa cliente
-        smartsheet_client = smartsheet.Smartsheet(settings.SMARTSHEET_TOKEN)
+        smartsheet_client = SmartsheetClient.criar_cliente(settings.SMARTSHEET_TOKEN)
 
         # Puxa a planilha
         sheet = smartsheet_client.Sheets.get_sheet(sheet_id)

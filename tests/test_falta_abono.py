@@ -4,10 +4,20 @@ from unittest.mock import Mock, patch
 from selenium.common.exceptions import ElementClickInterceptedException, TimeoutException
 
 from services.problema_no_equipamento import falta_abono as abono
-from utils.pesquisa_temporarios import abrir_editor_pe
+from utils.pesquisa_temporarios import PontoFechado, abrir_editor_pe
 
 
 class AberturaEditorTest(unittest.TestCase):
+    def test_tabela_bloqueada_interrompe_espera_sem_clicar(self):
+        driver = Mock()
+        driver.execute_script.return_value = False
+        cadeado = Mock()
+        driver.find_elements.side_effect = lambda _, xpath: (
+            [cadeado] if 'tr[2]' in xpath and 'Fechado' in xpath else [])
+        with self.assertRaises(PontoFechado):
+            abrir_editor_pe(driver, timeout=0)
+        cadeado.click.assert_not_called()
+
     def test_link_editar_da_mesma_celula_so_e_usado_na_conferencia(self):
         driver = Mock()
         driver.execute_script.return_value = False
@@ -62,6 +72,11 @@ class FaltaAbonoTest(unittest.TestCase):
         abono.abrir_editor_pe.side_effect = TimeoutException()
         self.driver.find_elements.return_value = [Mock()]
         self.assertEqual(self.resultado()['Motivo Recusa'], 'ponto fechado')
+        self.salvar.click.assert_not_called()
+
+    def test_bloqueio_confirmado_na_abertura_nao_tenta_salvar(self):
+        abono.abrir_editor_pe.side_effect = PontoFechado()
+        self.assertEqual(self.resultado(), {'Status': 'Não Tratado', 'Motivo Recusa': 'ponto fechado'})
         self.salvar.click.assert_not_called()
 
     def jornada(self, total, *, data='19/12/2026', editor_aberto=True):

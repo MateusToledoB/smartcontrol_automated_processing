@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from orchestrators import reprocessar_erros_041 as revisao
-from orchestrators import smartsheet_dispatcher_temp as temp
+from orchestrators import processamento as lote
+from orchestrators import smartsheet_dispatcher_pe as pe
 
 
 class Revisao041Test(unittest.TestCase):
@@ -23,15 +24,16 @@ class Revisao041Test(unittest.TestCase):
         self.smart.Sheets.get_row.side_effect = lambda *_: self.linha()
         self.smart.Sheets.update_rows.return_value.message = 'SUCCESS'
         pasta = Path(self.enterContext(TemporaryDirectory()))
-        for modulo in (temp, revisao):
-            self.enterContext(patch.object(modulo, 'PENDENTES', pasta))
-        self.enterContext(patch.object(revisao, 'settings'))
-        self.enterContext(patch.object(revisao.SmartsheetClient, 'setup_smartsheet',
+        self.enterContext(patch.object(lote, 'PENDENTES', pasta))
+        self.enterContext(patch.object(lote, 'signal'))
+        self.enterContext(patch.object(pe, 'settings'))
+        self.enterContext(patch.object(pe.SmartsheetClient, 'setup_smartsheet',
             return_value=(self.sheet, None, None, 42, self.smart)))
-        self.enterContext(patch.object(revisao.SmartsheetClient, 'return_df_crs',
+        self.enterContext(patch.object(pe.SmartsheetClient, 'return_df_crs',
             return_value=Obj(columns=['CR', 'Hora Justificada Empresa', 'Dia Justificado Empresa'])))
-        self.driver = self.enterContext(patch.object(revisao.DriverFactory, 'create_browser_driver'))
-        self.servico = self.enterContext(patch.object(revisao, 'FaltaAbono')).return_value
+        self.driver = self.enterContext(patch.object(lote.DriverFactory, 'create_browser_driver'))
+        self.servico = Mock()
+        self.servico.adjust = self.enterContext(patch.object(pe.FaltaAbono, 'adjust'))
         self.servico.adjust.return_value = [
             {'column': 'Status', 'value': 'Tratado'}, {'column': 'Motivo Recusa', 'value': ''}]
 
@@ -58,10 +60,9 @@ class Revisao041Test(unittest.TestCase):
 
     def test_pendencia_reenvia_so_o_resultado(self):
         self.smart.Sheets.update_rows.side_effect = RuntimeError('indisponível')
-        with self.assertRaises(RuntimeError):
-            revisao.main(executar=True)
+        self.assertEqual(revisao.main(executar=True)['falhas'], 1)
         self.smart.Sheets.update_rows.side_effect = None
         revisao.main(executar=True)
         self.servico.adjust.assert_called_once_with()
         self.assertEqual(self.smart.Sheets.update_rows.call_count, 2)
-        self.assertFalse(list(temp.PENDENTES.iterdir()))
+        self.assertFalse(list(lote.PENDENTES.iterdir()))

@@ -25,10 +25,12 @@ class DriverFactory:
         else:
             options.binary_location = (
                 os.getenv("CHROME_HEADLESS_SHELL_PATH")
+                or os.getenv("CHROME_BROWSER_PATH")
                 or shutil.which("chrome-headless-shell")
                 or shutil.which("chromium")
                 or shutil.which("google-chrome")
             )
+            options.add_argument("--headless=new")
 
         # Mantem o consumo de GPU baixo mesmo com varios drivers abertos em paralelo
         options.add_argument("--disable-gpu")
@@ -75,6 +77,8 @@ class DriverFactory:
             chromedriver_path = os.getenv("CHROMEDRIVER_PATH") or shutil.which("chromedriver")
         service = Service(executable_path=chromedriver_path) if chromedriver_path else Service()
         driver = webdriver.Chrome(service=service, options=options)
+        driver.command_executor.client_config.timeout = 45
+        driver.set_page_load_timeout(30)
 
         return driver
 

@@ -55,12 +55,17 @@ class SmartsheetClient:
         })
 
     @staticmethod
+    def valor_ou_link(celula):
+        return getattr(getattr(celula, "hyperlink", None), "url", None) or celula.value
+
+    @staticmethod
     def update_bulk(all_updates, sheet_id):
         smart = smartsheet.Smartsheet(SmartsheetClient.SMARTSHEET_TOKEN)
         sheet = smart.Sheets.get_sheet(sheet_id)
 
         # Mapeia nome da coluna -> column_id
         column_map = {col.title: col.id for col in sheet.columns}
+        linhas = None
 
         rows_to_update = []
 
@@ -68,6 +73,18 @@ class SmartsheetClient:
             if "row_id" not in item:
                 print("[update_bulk] Item ignorado: row_id ausente.")
                 continue
+
+            # A planilha pode ter sido corrigida enquanto o robô conferia a jornada.
+            if "valores_esperados" in item:
+                if linhas is None:
+                    linhas = {r.id: r for r in sheet.rows}
+                atual = linhas.get(item["row_id"])
+                if atual is None:
+                    continue
+                valores = {c.column_id: SmartsheetClient.valor_ou_link(c) for c in atual.cells}
+                if any(nome not in column_map or valores.get(column_map[nome]) != valor
+                       for nome, valor in item["valores_esperados"].items()):
+                    continue
 
             updates = item.get("updates", [])
             if not updates:

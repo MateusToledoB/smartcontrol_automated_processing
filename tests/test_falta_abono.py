@@ -4,6 +4,21 @@ from unittest.mock import Mock, patch
 from selenium.common.exceptions import ElementClickInterceptedException, TimeoutException
 
 from services.problema_no_equipamento import falta_abono as abono
+from utils.pesquisa_temporarios import abrir_editor_pe
+
+
+class AberturaEditorTest(unittest.TestCase):
+    def test_link_editar_da_mesma_celula_so_e_usado_na_conferencia(self):
+        driver = Mock()
+        driver.execute_script.return_value = False
+        link = Mock()
+        seletor = '//*[@id="scroll_table_1"]/tbody/tr[3]/td[1]/a[@title="Editar"]'
+        driver.find_elements.side_effect = lambda _, xpath: [link] if xpath == seletor else []
+        with self.assertRaises(TimeoutException):
+            abrir_editor_pe(driver, timeout=0)
+        link.click.assert_not_called()
+        abrir_editor_pe(driver, timeout=0, aceitar_link=True)
+        link.click.assert_called_once_with()
 
 
 class FaltaAbonoTest(unittest.TestCase):
@@ -47,6 +62,89 @@ class FaltaAbonoTest(unittest.TestCase):
         abono.abrir_editor_pe.side_effect = TimeoutException()
         self.driver.find_elements.return_value = [Mock()]
         self.assertEqual(self.resultado()['Motivo Recusa'], 'ponto fechado')
+        self.salvar.click.assert_not_called()
+
+    def jornada(self, total, *, data='19/12/2026', editor_aberto=True):
+        self.driver.switch_to.frame.reset_mock()
+        abono.selecionar_data_jornada.reset_mock()
+        campo = Mock()
+        campo.get_attribute.return_value = data
+        linhas = []
+        for i in range(total):
+            linha = Mock()
+            linha.find_element.side_effect = [
+                Mock(get_attribute=Mock(return_value=data)),
+                Mock(get_attribute=Mock(return_value=f'{8+i:02d}:00')),
+            ]
+            linhas.append(linha)
+        self.driver.find_element.return_value.find_elements.return_value = [Mock(), *linhas] + [Mock()] * 4
+
+        def localizar(_, seletor):
+            if seletor == self.servico.FRAME_JORNADA:
+                return [Mock()]
+            if seletor == 'data_jornada' and (abono.selecionar_data_jornada.called
+                                              or (editor_aberto and self.driver.switch_to.frame.called)):
+                return [campo]
+            return linhas if 'Incluído' in seletor else []
+
+        self.driver.find_elements.side_effect = localizar
+        self.espera.until.side_effect = None
+
+    def test_timeout_com_batidas_pares_limpa_recusa_sem_salvar(self):
+        abono.abrir_editor_pe.side_effect = TimeoutException()
+        for total in (2, 4, 6, 8):
+            with self.subTest(total=total):
+                self.jornada(total)
+                self.assertEqual(self.resultado(), {'Status': 'Tratado', 'Motivo Recusa': ''})
+        abono.selecionar_data_jornada.assert_called_with(self.driver, '19/12/2026')
+        abono.clicar.assert_not_called()
+        self.salvar.click.assert_not_called()
+        self.observar.assert_not_called()
+
+    def test_timeout_sem_par_confirmado_preserva_recusa(self):
+        abono.abrir_editor_pe.side_effect = TimeoutException()
+        for total, data in ((0, '19/12/2026'), (1, '19/12/2026'), (3, '19/12/2026'), (2, '18/12/2026')):
+            with self.subTest(total=total, data=data):
+                self.jornada(total, data=data)
+                self.assertEqual(self.resultado(), {'Status': 'Não Tratado', 'Motivo Recusa': abono.TIMEOUT_ABERTURA})
+        self.salvar.click.assert_not_called()
+
+    def test_timeout_com_editor_indisponivel_mantem_erro_original(self):
+        abono.abrir_editor_pe.side_effect = TimeoutException()
+        self.assertEqual(self.resultado(), {
+            'Status': 'Não Tratado',
+            'Motivo Recusa': 'Tempo esgotado ao abrir o editor de ponto (TimeoutException). Nenhum salvamento iniciado.',
+        })
+        abono.selecionar_data_jornada.assert_not_called()
+        self.salvar.click.assert_not_called()
+
+    def test_timeout_com_frame_de_resultados_permite_nova_abertura_so_para_conferir(self):
+        self.jornada(2, editor_aberto=False)
+        abono.abrir_editor_pe.side_effect = [TimeoutException(), None]
+        self.assertEqual(self.resultado()['Status'], 'Tratado')
+        abono.abrir_editor_pe.assert_called_with(self.driver, timeout=5, aceitar_link=True)
+        self.salvar.click.assert_not_called()
+
+    def test_timeout_apos_clique_reaproveita_editor_aberto(self):
+        self.jornada(2)
+        abono.aguardar_livre.side_effect = TimeoutException()
+        self.assertEqual(self.resultado()['Status'], 'Tratado')
+        abono.abrir_editor_pe.assert_called_once_with(self.driver)
+        self.salvar.click.assert_not_called()
+
+    def test_timeout_com_mudanca_na_contagem_preserva_recusa(self):
+        self.jornada(2)
+        self.driver.find_element.return_value.find_elements.return_value.append(Mock())
+        abono.abrir_editor_pe.side_effect = TimeoutException()
+        self.assertEqual(self.resultado(), {'Status': 'Não Tratado', 'Motivo Recusa': abono.TIMEOUT_ABERTURA})
+        self.salvar.click.assert_not_called()
+
+    def test_timeout_na_selecao_da_data_nao_aplica_regra(self):
+        self.jornada(2)
+        abono.selecionar_data_jornada.side_effect = TimeoutException()
+        retorno = self.resultado()
+        self.assertEqual(retorno['Status'], 'Não Tratado')
+        self.assertIn('selecionar a data da jornada', retorno['Motivo Recusa'])
         self.salvar.click.assert_not_called()
 
     def test_justificativa_existente_nao_salva_de_novo(self):

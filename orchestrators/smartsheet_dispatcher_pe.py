@@ -2,14 +2,24 @@ from datetime import datetime, timedelta
 import time
 import signal
 
+from selenium.common.exceptions import WebDriverException
+
 from core.settings import settings
 from infrastructure.smartsheet.smartsheet_client import SmartsheetClient
 from infrastructure.frontend_mapping.api_mapping_site import send_execution_mapping
 from services.problema_no_equipamento.horario_contratual_previsto import HorarioContratualPrevisto
 from services.problema_no_equipamento.informar_horario_realizado import InformarHorarioRealizado
-from services.problema_no_equipamento.falta_abono import FaltaAbono
+from services.problema_no_equipamento.falta_abono import FaltaAbono, TIMEOUT_ABERTURA
 from services.problema_no_equipamento.falta_com_desconto_bh import FaltaDescontoBH
 from utils.driver_factory import DriverFactory
+from utils.resultado_apontamento import normalizar_texto
+
+
+MOTIVOS_ABONO = {
+    "04.1 - faltas sem justificativa",
+    "04.3 - atrasos sem justificativa",
+    "aprendiz - dia de curso",
+}
 
 
 class SmartsheetDispatcher:
@@ -145,7 +155,13 @@ class SmartsheetDispatcher:
                 row_id = linha.id
                 linha_numero = linha.row_number
 
-                if status is None:
+                reavaliar_timeout = (
+                    (status is None or normalizar_texto(status).casefold() in {"não tratado", "nao tratado"})
+                    and normalizar_texto(motivo_recusa) == TIMEOUT_ABERTURA
+                    and motivo_alteracao_normalizado in MOTIVOS_ABONO
+                    and str(classificacao).casefold() in FaltaAbono.dict_classificacao_fata
+                )
+                if status is None or reavaliar_timeout:
                     print(
                         f"linha {linha_numero} - "
                         f"Colaborador: {colaborador} - "
@@ -153,7 +169,25 @@ class SmartsheetDispatcher:
                         f"Classificação: {classificacao}"
                     )
 
-                    driver.get(link1_ponto)
+                    if reavaliar_timeout:
+                        if "Link1" not in nome_coluna_para_indice:
+                            continue
+                        valores_esperados = {
+                            campo: SmartsheetClient.valor_ou_link(linha.cells[nome_coluna_para_indice[campo]])
+                            for campo in ("Status", "Motivo Recusa", "Data_do_Registro", "Colaborador",
+                                          "Motivo Alteração", "Classificação da Falta", "Link1")
+                            if campo in nome_coluna_para_indice
+                        }
+                        link1_ponto = valores_esperados["Link1"]
+                        if not isinstance(link1_ponto, str) or not link1_ponto.startswith("https://"):
+                            continue
+                        try:
+                            driver.get(link1_ponto)
+                        except WebDriverException as exc:
+                            print(f"[dispatcher_pe] Linha {linha_numero} | Falha na consulta: {type(exc).__name__}")
+                            continue
+                    else:
+                        driver.get(link1_ponto)
 
                     match str(classificacao).strip().lower():
 
@@ -190,11 +224,7 @@ class SmartsheetDispatcher:
                             | "liberado pelo cliente"
                             | "capacitação teórica"
                         ):
-                            if (
-                                motivo_alteracao_normalizado == "04.1 - faltas sem justificativa"
-                                or motivo_alteracao_normalizado == "04.3 - atrasos sem justificativa"
-                                or motivo_alteracao_normalizado == "aprendiz - dia de curso"
-                            ):
+                            if motivo_alteracao_normalizado in MOTIVOS_ABONO:
                                 service = FaltaAbono(
                                     driver=driver,
                                     row_id=row_id,
@@ -207,7 +237,10 @@ class SmartsheetDispatcher:
                                     observacao=observacao,
                                     gerente_regional=gerente_regional
                                 )
-                                updates = service.adjust()
+                                if reavaliar_timeout:
+                                    updates = service.conferir_timeout_abertura()
+                                else:
+                                    updates = service.adjust()
 
                             elif motivo_alteracao_normalizado == "09.1 - b.h. negativo":
                                 service = FaltaDescontoBH(
@@ -224,10 +257,10 @@ class SmartsheetDispatcher:
                                 updates = service.adjust()
 
                     if updates:
-                        all_updates.append({
-                            "row_id": row_id,
-                            "updates": updates
-                        })
+                        item = {"row_id": row_id, "updates": updates}
+                        if reavaliar_timeout:
+                            item["valores_esperados"] = valores_esperados
+                        all_updates.append(item)
 
                         if len(all_updates) >= batch_size:
                             batch_count = len(all_updates)

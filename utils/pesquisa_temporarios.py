@@ -168,13 +168,13 @@ def pesquisar_temporario(driver, cpf, data_registro):
     return aguardar_resultado(driver)
 
 
-def abrir_editor_pe(driver, timeout=60):
+def abrir_editor_pe(driver, timeout=60, *, aceitar_link=False):
     """Abre o editor existente na tabela principal ou no frame de resultados.
 
     Repete apenas a localização/abertura, nunca ações de salvar tratamento.
-    Mantém o seletor original; sem resultado não escolhe outro colaborador.
+    Na conferência, aceita também o link Editar da mesma célula se a imagem falhar.
     """
-    seletor = '//*[@id="scroll_table_1"]/tbody/tr[3]/td[1]/a/img'
+    link = '//*[@id="scroll_table_1"]/tbody/tr[3]/td[1]/a'
 
     def tentar(d):
         try:
@@ -192,7 +192,9 @@ def abrir_editor_pe(driver, timeout=60):
                 """)
                 if bloqueado:
                     continue
-                elementos = d.find_elements(By.XPATH, seletor)
+                elementos = d.find_elements(By.XPATH, link + '/img')
+                if aceitar_link and (not elementos or not elementos[0].is_displayed()):
+                    elementos = d.find_elements(By.XPATH, link + '[@title="Editar"]')
                 if len(elementos) == 1 and elementos[0].is_displayed() and elementos[0].is_enabled():
                     elementos[0].click()
                     return True

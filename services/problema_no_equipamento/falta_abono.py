@@ -1,9 +1,10 @@
+from contextlib import suppress
 from datetime import timedelta
 import re
 
 from selenium.common.exceptions import (
     ElementClickInterceptedException, NoSuchElementException,
-    StaleElementReferenceException, TimeoutException,
+    StaleElementReferenceException, TimeoutException, WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
@@ -14,8 +15,12 @@ from services.treatment_rules import TreatmentRules
 from utils.pesquisa_temporarios import (
     abrir_editor_pe, aguardar_livre, clicar, selecionar_data_jornada,
 )
-from utils.resultado_apontamento import notificacoes_visiveis
+from utils.resultado_apontamento import conferir_batidas, notificacoes_visiveis
 from utils.selenium_utils import SeleniumUtils
+
+
+FASE_ABERTURA = "abrir o editor de ponto"
+TIMEOUT_ABERTURA = f"Tempo esgotado ao {FASE_ABERTURA} (TimeoutException). Nenhum salvamento iniciado."
 
 
 def _resultado(status, motivo=""):
@@ -75,6 +80,57 @@ class FaltaAbono:
                       "normalize-space(following-sibling::text()[1])='Dispensa / suspensão']")
     SALVAR = "//*[@id='motivo_abonar']/following::*[@title='Salvar'][1]"
     FECHADO = "//span[@title='Fechado']//img[@src='/smartgps/images/bt_travar_d.png']"
+    FRAME_JORNADA = '//*[@id="v-app-div"]/div[1]/div/div/div[2]/div/iframe'
+
+    def _ponto_fechado(self):
+        return any(e.is_displayed() for e in self.driver.find_elements(By.XPATH, self.FECHADO))
+
+    def _contar_batidas(self, espera):
+        espera.until(EC.presence_of_element_located((By.ID, "marcacoes_jornada_div")))
+        return len(self.driver.find_elements(
+            By.XPATH, '//*[@id="marcacoes_jornada_div"]//td[normalize-space()="Incluído"]'
+            '/ancestor::tr/following-sibling::tr'
+            '[following-sibling::tr/td[normalize-space()="Carga horária :"]]'))
+
+    def _acessar_jornada_para_conferencia(self, espera):
+        def editor_visivel():
+            return any(e.is_displayed() for e in self.driver.find_elements(By.ID, "data_jornada"))
+
+        # O clique pode ter funcionado antes de a espera pelo portal expirar.
+        if editor_visivel():
+            return
+        for frame in self.driver.find_elements(By.XPATH, self.FRAME_JORNADA):
+            if frame.is_displayed():
+                self.driver.switch_to.frame(frame)
+                if editor_visivel():
+                    return
+                self.driver.switch_to.default_content()
+
+        abrir_editor_pe(self.driver, timeout=5, aceitar_link=True)
+        espera.until(EC.frame_to_be_available_and_switch_to_it((By.XPATH, self.FRAME_JORNADA)))
+
+    def conferir_timeout_abertura(self):
+        """Confere a jornada sem lançar abono. Sem confirmação, preserva a recusa."""
+        try:
+            self.driver.switch_to.default_content()
+            if self._ponto_fechado():
+                return []
+            espera = WebDriverWait(self.driver, 10)
+            self._acessar_jornada_para_conferencia(espera)
+            selecionar_data_jornada(self.driver, self.data_registro)
+            if self._ponto_fechado():
+                return []
+            total = self._contar_batidas(espera)
+            if not total or total % 2:
+                return []
+            if conferir_batidas(self.driver, total, self.data_registro) is None:
+                return _resultado("Tratado")
+        except (WebDriverException, ValueError) as exc:
+            print(f"[abono] Linha {self.row_id} | Conferência após timeout: {type(exc).__name__}", flush=True)
+        finally:
+            with suppress(WebDriverException):
+                self.driver.switch_to.default_content()
+        return []
 
     def _registrada(self, motivo):
         # As opções vêm exclusivamente da tabela de classificações do robô.
@@ -99,11 +155,13 @@ class FaltaAbono:
               f"Salvamento iniciado: {salvamento_iniciado}", flush=True)
         if not salvamento_iniciado:
             try:
-                if any(e.is_displayed() for e in self.driver.find_elements(By.XPATH, self.FECHADO)):
+                if self._ponto_fechado():
                     return _recusa("ponto fechado")
             except Exception:
                 # Uma sessão encerrada também impede a consulta ao cadeado.
                 pass
+            if fase == FASE_ABERTURA and isinstance(erro, TimeoutException):
+                return self.conferir_timeout_abertura() or _recusa(TIMEOUT_ABERTURA)
         if isinstance(erro, TimeoutException):
             detalhe = "Tempo esgotado"
         elif isinstance(erro, ElementClickInterceptedException):
@@ -129,13 +187,12 @@ class FaltaAbono:
             if not classificacao:
                 return _recusa("Classificação da falta ausente ou não reconhecida.")
 
-            fase = "abrir o editor de ponto"
+            fase = FASE_ABERTURA
             abrir_editor_pe(self.driver)
             aguardar_livre(self.driver)
             fase = "acessar o formulário da jornada"
             espera = WebDriverWait(self.driver, 20)
-            espera.until(EC.frame_to_be_available_and_switch_to_it(
-                (By.XPATH, '//*[@id="v-app-div"]/div[1]/div/div/div[2]/div/iframe')))
+            espera.until(EC.frame_to_be_available_and_switch_to_it((By.XPATH, self.FRAME_JORNADA)))
             fase = "selecionar a data da jornada"
             selecionar_data_jornada(self.driver, self.data_registro)
 
@@ -161,10 +218,7 @@ class FaltaAbono:
             observar = abs(self._ler_duracao_falta(duracao)) > timedelta(hours=3)
 
             fase = "contar as batidas da jornada"
-            espera.until(EC.presence_of_element_located((By.ID, "marcacoes_jornada_div")))
-            total = len(self.driver.find_elements(
-                By.XPATH, '//td[normalize-space()="Incluído"]/ancestor::tr/following-sibling::tr'
-                '[following-sibling::tr/td[normalize-space()="Carga horária :"]]'))
+            total = self._contar_batidas(espera)
             liberado = classificacao == "Hora Justificada Empresa"
             if liberado and total > 4:
                 return _recusa("Mais de 4 batidas")
